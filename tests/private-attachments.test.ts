@@ -79,3 +79,44 @@ it('refuses untrusted URL origins and private addresses before a request',async(
   const m=f.input(url,[{kind:'file',name:'a',url}]);await expect(f.files.download(room,m.attachments[0].attachmentId!)).rejects.toThrow();
  }
 });
+
+it.each([2000,20000])('shares bounded protection scans for 50 files and %i historical deliveries',async count=>{
+ const f=fixture(),paths:string[]=[];
+ for(let i=0;i<50;i++){const path=join(f.config.stateDir,'attachments','managed-'+i);paths.push(path);await f.files.write(path,Buffer.from('abc'),{roomId:room,artifactId:'artifact-'+i});}
+ f.store.transaction(()=>{for(let i=0;i<count;i++)f.store.db.prepare('INSERT INTO outbox VALUES(?,?,?,?,?)').run('old-'+i,room,'sent',1,JSON.stringify({id:'old-'+i,status:'sent',dueAt:1,message:{roomId:room,text:'Archived response'}}));});
+ const protect=vi.spyOn(f.files as any,'protectedFiles'),outbox=vi.spyOn(f.store,'outbox');
+ await f.files.sweep(true);
+ expect(protect).toHaveBeenCalledTimes(2);expect(outbox.mock.calls.every(([status])=>status==='pending'||status==='sending')).toBe(true);
+ expect(paths.every(existsSync)).toBe(true);
+ const time=Date.now();vi.spyOn(Date,'now').mockReturnValue(time+8*86400000);
+ await f.files.sweep(true);expect(paths.some(existsSync)).toBe(false);
+ protect.mockClear();await f.files.sweep(true);expect(protect).not.toHaveBeenCalled();
+});
+it('joins forced sweeps and protects references added between deletion batches',async()=>{
+ const f=fixture(),paths:string[]=[];
+ for(let i=0;i<33;i++){const path=join(f.config.stateDir,'attachments','batch-'+i);paths.push(path);await f.files.write(path,Buffer.from('abc'),{roomId:room,artifactId:'artifact-'+i});}
+ await f.files.sweep(true);const time=Date.now();vi.spyOn(Date,'now').mockReturnValue(time+8*86400000);
+ const original=(f.files as any).protectedFiles.bind(f.files);let batches=0;
+ vi.spyOn(f.files as any,'protectedFiles').mockImplementation(()=>{
+  const ids=original();if(++batches===1)queueMicrotask(()=>f.store.enqueue({roomId:room,text:'Queued attachment',files:[{kind:'file',artifactId:'artifact-32',name:'notes.txt',bytes:3,sha256:'a'.repeat(64),file:paths[32]}]}));return ids;
+ });
+ const first=f.files.sweep(true);expect(f.files.sweep()).toBe(first);expect(f.files.sweep(true)).toBe(first);await first;
+ expect(paths.slice(0,32).some(existsSync)).toBe(false);expect(existsSync(paths[32])).toBe(true);expect(batches).toBe(2);
+});
+it('rechecks a download lease acquired after sweep candidates were selected',async()=>{
+ const f=fixture(async()=>Buffer.from('abc')),m=f.input(),a=await f.files.download(room,m.attachments[0].attachmentId!);
+ await f.files.sweep(true);const time=Date.now();vi.spyOn(Date,'now').mockReturnValue(time+8*86400000);
+ const sweep=f.files.sweep(true),download=f.files.download(room,a.attachmentId!);
+ await sweep;expect(existsSync(a.localFile!)).toBe(true);expect((await download).sha256).toBe(a.sha256);
+ await f.files.sweep(true);expect(existsSync(a.localFile!)).toBe(false);
+});
+it('persists interrupted deletion intent and retries safely after restart',async()=>{
+ const f=fixture(),path=join(f.config.stateDir,'attachments','interrupted'),outside=join(f.root,'outside');
+ await f.files.write(path,Buffer.from('abc'),{roomId:room});await f.files.sweep(true);
+ const time=Date.now();vi.spyOn(Date,'now').mockReturnValue(time+8*86400000);
+ writeFileSync(outside,'preserve');rmSync(path);symlinkSync(outside,path);
+ await expect(f.files.sweep(true)).rejects.toThrow('attachment_symlink');expect(readFileSync(outside,'utf8')).toBe('preserve');
+ expect(JSON.parse(readFileSync(join(f.config.stateDir,'attachments/manifest.json'),'utf8'))[0].state).toBe('deleting');
+ rmSync(path);writeFileSync(path,'abc');const restarted=new AttachmentService(f.config,f.store);clean.push(()=>restarted.close());
+ await restarted.sweep(true);expect(existsSync(path)).toBe(false);expect(readFileSync(outside,'utf8')).toBe('preserve');
+});
