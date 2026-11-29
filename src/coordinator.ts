@@ -64,6 +64,14 @@ export class Coordinator {
     store.privateAccess=this.privateAccess;
     this.attachments=new AttachmentService(config,store,undefined,publisher.privateFileUrl?.bind(publisher));
     this.scheduledTasks=new ScheduledTaskHost(config,store,publisher,this.privateAccess,this.attachments);
+    this.scheduledTasks.service.beforeDispatch=(runs,now)=>{
+      // Due/manual dispatch can fall between maintenance ticks. Recheck only
+      // this plan's outstanding runs before making the overlap decision.
+      for(const run of runs){
+        for(const row of store.outboxForScheduleRun(run.id))if(row.status==='pending'&&row.deliveryExpiresAt!==undefined&&now>row.deliveryExpiresAt)this.deliveryCurrent(row);
+        if(run.snapshot.deliveryMode!=='local'&&!run.outboxId&&!['queued','running'].includes(run.status)&&run.deliveryStatus==='pending'&&run.deliveryExpiresAt!==undefined&&now>run.deliveryExpiresAt)this.scheduledTasks.delivery(run.id,'stale');
+      }
+    };
     this.deliveries=new DeliveryService(store,this.scheduledTasks.service,join(config.stateDir,'workspaces'));
     publisher.setDeliveryGuard?.((key,roomId,deliveryId=key)=>{
       const row=store.outboxById(deliveryId);

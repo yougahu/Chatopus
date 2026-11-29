@@ -698,10 +698,14 @@ it.each([true,false])('throttles expiration reads before database work with sche
 });
 it('expires the previous unattempted delivery before checking the next occurrence for overlap',async()=>{
  const f=fixture();f.publisher.deferred=true;
- const plan=f.service.create(ADMIN,task({executionKind:'reminder',catchUpWindowMs:1000,scheduleSpec:{kind:'interval',anchorAt:Date.now()+1000,intervalMs:HOUR_MS}}),'next-period');
+ const plan=f.service.create(ADMIN,task({executionKind:'reminder',catchUpWindowMs:HOUR_MS-100,scheduleSpec:{kind:'interval',anchorAt:Date.now()+1000,intervalMs:HOUR_MS}}),'next-period');
  f.advance();const first=f.service.dispatchDue(run=>({outboxId:f.store.enqueue({roomId:ROOM,text:'Previous reminder'},{scheduleRunId:run.id})}))[0];
  expect(f.store.outboxById(first.outboxId!)?.status).toBe('pending');
- f.advance(HOUR_MS);await f.coordinator.tick();
+ // Maintenance runs while the old delivery is still valid, then the next
+ // occurrence arrives only 500 ms later. Hold transport until the due tick.
+ const row=f.store.outboxById(first.outboxId!)!;row.dueAt=Date.now()+HOUR_MS;f.store.saveOutbox(row);
+ f.advance(HOUR_MS-500);await f.coordinator.tick();
+ f.advance(500);await f.coordinator.tick();
  expect(f.store.outboxById(first.outboxId!)?.status).toBe('stale');
  const next=f.service.runs(ADMIN,plan.id).items[0];expect(next.id).not.toBe(first.id);expect(next.reason).not.toBe('overlap');
 });

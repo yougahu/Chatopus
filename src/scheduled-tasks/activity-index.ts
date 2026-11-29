@@ -69,6 +69,8 @@ export class RunActivityIndex {
   runs(scheduleId?:string):ScheduleRun[]{
     this.sync();
     const where=scheduleId===undefined?'':'WHERE a.schedule_id=?';
-    return this.db.prepare(`SELECT r.data FROM schedule_run_activity a JOIN schedule_runs r ON r.id=a.run_id ${where} ORDER BY r.rowid`).all(...(scheduleId===undefined?[]:[scheduleId])).map(row=>decode<ScheduleRun>(row));
+    // Pin the small candidate set as the outer loop; ORDER BY rowid must not
+    // persuade SQLite to scan all historical runs and probe this index.
+    return this.db.prepare(`SELECT r.data FROM schedule_run_activity a CROSS JOIN schedule_runs r ON r.id=a.run_id ${where} ORDER BY r.rowid`).all(...(scheduleId===undefined?[]:[scheduleId])).map(row=>decode<ScheduleRun>(row));
   }
 }

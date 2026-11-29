@@ -40,6 +40,9 @@ it.each([2000,20000])('reads only outstanding candidates among %i completed runs
  expect(reads.filter(r=>/SELECT (?:r\.)?data FROM/.test(r.sql)).reduce((sum,r)=>sum+r.rows,0)).toBe(3);
  expect(f.service.runs(admin,f.schedule.id,{offset:10,limit:25})).toMatchObject({total:count+1,hasMore:true});
  expect(reads.at(-1)?.rows).toBe(25);
+ const sql=reads.find(r=>r.sql.startsWith('SELECT r.data'))!.sql;
+ const plan=f.store.db.prepare('EXPLAIN QUERY PLAN '+sql).all().map(row=>row.detail).join(' ');
+ expect(plan).toContain('SEARCH r USING INDEX');expect(plan).not.toContain('SCAN r');
 });
 it.each([1000,10000])('paginates %i ended plans in SQL and excludes them from host validation',count=>{
  const f=fixture();f.store.transaction(()=>{
