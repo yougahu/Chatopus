@@ -9,7 +9,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Config } from './config.js';
 import { taskHandoff } from './task-handoff.js';
-import { Store, type ResultRow, type OutboxRow } from './store.js';
+import { Store, type ResultRow, type OutboxRow, type QueueCursor } from './store.js';
 import { renderReplyLinks, assertLinkReferencesUnchanged } from './tools/reply-links.js';
 import { routeSchema, reportSchema, validateRouteActions, enforceReferenceThreads, ROUTER_REPLY_HISTORY_LIMIT } from './protocol.js';
 import { describeAddressing, type AddressingBotReply } from './router-context.js';
@@ -43,6 +43,8 @@ export class Coordinator {
   private dispatchTask?:Promise<void>;
   private stopped=false;
   private timer?:ReturnType<typeof setInterval>;
+  private resultCursor?:QueueCursor;
+  private deliveryCursor?:QueueCursor;
   private lastChatter=new Map<string,number>();
   private batches=new Map<string,RoomBatch>();
   private batchTasks=new Set<Promise<void>>();
@@ -64,9 +66,9 @@ export class Coordinator {
     this.scheduledTasks=new ScheduledTaskHost(config,store,publisher,this.privateAccess,this.attachments);
     this.deliveries=new DeliveryService(store,this.scheduledTasks.service,join(config.stateDir,'workspaces'));
     this.scheduledTasks.service.deliveryOutstanding=id=>this.deliveries.outstanding(id);
-    publisher.setDeliveryGuard?.((key,roomId)=>{
-      const row=store.outbox().find(row=>row.id===key||row.message.files?.some(file=>key===row.id+':file:'+file.artifactId));
-      return !!row&&row.message.roomId===roomId&&row.status==='sending'&&this.deliveryCurrent(row);
+    publisher.setDeliveryGuard?.((key,roomId,deliveryId=key)=>{
+      const row=store.outboxById(deliveryId);
+      return !!row&&(key===row.id||!!row.message.files?.some(file=>key===row.id+':file:'+file.artifactId))&&row.message.roomId===roomId&&row.status==='sending'&&this.deliveryCurrent(row);
     });
     if(runtime.sharedMemory)this.memoryIngestion=new OpenVikingIngestion({access:room=>this.roomAllowed(room)?this.captureAccess(room)?.signal:false,db:store.db,sharedMemory:runtime.sharedMemory,source:store.roomMemory,
       concurrency:Math.max(1,config.concurrency-1),batchSize:config.memory?.ingestBatchSize,batchWindowMs:config.memory?.ingestBatchWindowMs,
@@ -133,9 +135,9 @@ export class Coordinator {
       if(inserted&&control){
         let text:string;try{text=runPrivateControl(message,this.store,this.scheduledTasks,id=>{cancelAfterCommit.add(id);},parts=>{
           const actor={kind:'user' as const,roomId:message.roomId,userId:message.authorId,sourceInputId:message.id};
-          if(parts[0]==='list')return this.deliveries.list(actor).map(value=>deliveryText(this.store.outbox().find(row=>row.id===value.id)!)).join('\n')||'暂无待核对投递。';
-          const row=this.store.outbox().find(row=>row.id===parts[1]);if(!row)throw new Error('投递不存在。');
-          const result=this.deliveries.resolve(actor,{outboxId:row.id,decision:parts[0]==='received'?'received':'abandon',partIds:parts[2]?[parts[2]]:undefined,expectedResolutionVersion:row.resolutionVersion??0,key:message.id});return deliveryText(this.store.outbox().find(row=>row.id===result.id)!);
+          if(parts[0]==='list')return this.deliveries.list(actor).map(value=>deliveryText(this.store.outboxById(value.id)!)).join('\n')||'暂无待核对投递。';
+          const row=this.store.outboxById(parts[1]);if(!row)throw new Error('投递不存在。');
+          const result=this.deliveries.resolve(actor,{outboxId:row.id,decision:parts[0]==='received'?'received':'abandon',partIds:parts[2]?[parts[2]]:undefined,expectedResolutionVersion:row.resolutionVersion??0,key:message.id});return deliveryText(this.store.outboxById(result.id)!);
         });}catch(error){text=this.taskError(error);}
         this.store.enqueue({roomId:message.roomId,replyToMessageId:message.messageId||undefined,sourceInputId:message.id,text},{id:'private-control:'+message.id});this.store.messageStatus(message.id,'routed');return false;
       }
@@ -281,8 +283,7 @@ export class Coordinator {
       // A quoted bot reply may be older than the bounded reply history. Describe
       // only platform-confirmed sends as of this routing snapshot, not plans.
       const referencedIds=new Set(messages.map(message=>message.replyToMessageId).filter(Boolean));
-      const sentReplies:AddressingBotReply[]=this.store.outbox('sent').filter(row=>row.message.roomId===roomId
-        &&row.platformMessageId&&referencedIds.has(row.platformMessageId)&&typeof row.sentAt==='number'&&row.sentAt<=currentTime).map(row=>{
+      const sentReplies:AddressingBotReply[]=this.store.referencedReplies(roomId,[...referencedIds] as string[],currentTime).map(row=>{
           const associated=row.associationThreadId??row.threadId;
           const thread=associated?this.store.thread(associated):undefined;
           return {roomId,messageId:row.platformMessageId!,...(thread?.roomId===roomId?{threadId:thread.id}:{})};
@@ -420,11 +421,11 @@ export class Coordinator {
             if(emitted.has(originalAction))continue;emitted.add(originalAction);
             try{
               let text:string;
-              if(action.action==='resend_delivery'){if(preparationErrors.has(preparationKey(originalAction)))throw preparationErrors.get(preparationKey(originalAction));const run=preparedResends.get(preparationKey(originalAction));if(!run)throw new Error('补发内容尚未核验。');text='补发已登记：'+run();const original=this.store.outbox().find(row=>row.id===action.outboxId),scheduled=original?.scheduleRunId?this.scheduledTasks.service.getRun(original.scheduleRunId):undefined;if(scheduled)text+='。这是原计划时间 '+new Date(scheduled.scheduledAt).toISOString()+' 的历史结果。';}
+              if(action.action==='resend_delivery'){if(preparationErrors.has(preparationKey(originalAction)))throw preparationErrors.get(preparationKey(originalAction));const run=preparedResends.get(preparationKey(originalAction));if(!run)throw new Error('补发内容尚未核验。');text='补发已登记：'+run();const original=this.store.outboxById(action.outboxId),scheduled=original?.scheduleRunId?this.scheduledTasks.service.getRun(original.scheduleRunId):undefined;if(scheduled)text+='。这是原计划时间 '+new Date(scheduled.scheduledAt).toISOString()+' 的历史结果。';}
               else{
-                const outcome=this.deliveries.resolve({kind:'user',roomId,userId:message.authorId,sourceInputId:message.id},{...action,key:message.id});text=deliveryText(this.store.outbox().find(row=>row.id===outcome.id)!);
+                const outcome=this.deliveries.resolve({kind:'user',roomId,userId:message.authorId,sourceInputId:message.id},{...action,key:message.id});text=deliveryText(this.store.outboxById(outcome.id)!);
                 if(action.resumeSchedule&&outcome.closed){
-                  const row=this.store.outbox().find(row=>row.id===action.outboxId),run=row?.scheduleRunId?this.scheduledTasks.service.getRun(row.scheduleRunId):undefined;
+                  const row=this.store.outboxById(action.outboxId),run=row?.scheduleRunId?this.scheduledTasks.service.getRun(row.scheduleRunId):undefined;
                   if(run)try{const plan=this.scheduledTasks.service.get({kind:'admin'},run.scheduleId);text+='\n'+this.scheduledTasks.receipt(this.scheduledTasks.applyRouter(message,{op:'resume',id:plan.id,expectedVersion:plan.version}));}catch(error){text+='\n结案已完成，恢复未完成：'+this.taskError(error);}
                 }
               }
@@ -608,14 +609,13 @@ export class Coordinator {
   }
   /** Intake is persisted before route inference; a known quoted update gates publication. */
   private hasUnresolvedThreadInput(thread:ThreadCard):boolean {
-    const rows=this.store.db.prepare("SELECT data FROM messages WHERE room=? AND status IN ('pending','processing','failed') AND json_type(data,'$.replyToMessageId')='text' ORDER BY rowid").all(thread.roomId);
-    const last=this.store.inputs(thread.id).at(-1);
+    const last=this.store.lastInput(thread.id);
     const cutoff=last?Number(this.store.db.prepare('SELECT rowid FROM messages WHERE id=?').get(last.message.id)?.rowid??0):0;
+    const rows=this.store.db.prepare("SELECT data FROM messages WHERE room=? AND status IN ('pending','processing','failed') AND rowid>? AND json_type(data,'$.replyToMessageId')='text' ORDER BY rowid").all(thread.roomId,cutoff);
     return rows.some(row=>{
       const message=JSON.parse(String(row.data)) as GroupMessage;
       if(!hasWakeCandidate(message,this.config.botCallNames))return false;
-      const seq=Number(this.store.db.prepare('SELECT rowid FROM messages WHERE id=?').get(message.id)?.rowid??0);
-      return seq>cutoff&&this.store.resolveReference(message).threadId===thread.id;
+      return this.store.resolveReference(message).threadId===thread.id;
     });
   }
   private inputContext(message:GroupMessage,action:Extract<RouteAction,{action:'open_thread'|'append_thread'}>,request:RouterRequest) {
@@ -760,14 +760,14 @@ export class Coordinator {
       const verified=changed?await this.runtime.sharedMemory.project(row.message.roomId,memberIds):latest;
       if(!this.accessCurrent(lease))return false;
       if(this.preferenceRevisions(latest)!==this.preferenceRevisions(verified))throw new Error('Reply preferences changed during refresh');
-      const current=this.store.outbox('pending').find(value=>value.id===row.id) as PreferenceOutbox|undefined;
+      const current=this.store.outboxById(row.id,'pending') as PreferenceOutbox|undefined;
       if(!current||current.message.text!==row.message.text)return false;
       current.message={...current.message,text};if(current.hostLinks?.length)current.hostLinkTemplate=text;current.hostMemberMemory=structuredClone(verified);current.preferenceFailures=0;current.preferenceReadFailures=0;this.store.saveOutbox(current);Object.assign(row,current);
       // No await is allowed between the final revision verification and registration as sending.
       return freeze();
     }catch(error){
       if(!this.accessCurrent(lease))return false;
-      const current=this.store.outbox('pending').find(value=>value.id===row.id) as PreferenceOutbox|undefined;
+      const current=this.store.outboxById(row.id,'pending') as PreferenceOutbox|undefined;
       const rawCode=(error as {code?:unknown})?.code,code=typeof rawCode==='string'&&/^[A-Z][A-Z0-9_]{0,79}$/.test(rawCode)?rawCode:'PREFERENCE_REFRESH_FAILED';
       if(current){
         const count=phase==='rewrite'?(current.preferenceFailures=(current.preferenceFailures??0)+1):(current.preferenceReadFailures=(current.preferenceReadFailures??0)+1);
@@ -796,7 +796,7 @@ export class Coordinator {
   }
   /** Recheck between file actions so cancellation stops the remaining delivery. */
   private deliveryCurrent(row:OutboxRow):boolean {
-    const persisted=this.store.outbox().find(value=>value.id===row.id);
+    const persisted=this.store.outboxById(row.id);
     if(persisted&&(['pending','sending'].includes(row.status)&&!['pending','sending'].includes(persisted.status)
       ||JSON.stringify(persisted.invalidatedParts)!==JSON.stringify(row.invalidatedParts))){
       row.status=persisted.status;row.reason=persisted.reason;return false;
@@ -813,7 +813,7 @@ export class Coordinator {
       return false;
     }
     if(row.fileDeliveryNoticeFor){
-      const parent=this.store.outbox().find(value=>value.id===row.fileDeliveryNoticeFor);
+      const parent=this.store.outboxById(row.fileDeliveryNoticeFor);
       if(!parent||parent.message.roomId!==row.message.roomId||parent.scheduleRunId&&(!this.scheduledTasks.enabled||!this.scheduledTasks.service.canPublish(parent.scheduleRunId))){row.status='stale';this.store.saveOutbox(row);return false;}
     }
     if(row.scheduleRunId&&(!this.scheduledTasks.enabled||!this.scheduledTasks.service.canPublish(row.scheduleRunId))){row.status='stale';this.store.saveOutbox(row);this.scheduledTasks.delivery(row.scheduleRunId,'stale');return false;}
@@ -859,7 +859,8 @@ export class Coordinator {
       const abort=new AbortController();const promise=this.run(thread.id,abort).catch(e=>this.error('worker',e)).finally(()=>this.active.delete(thread.id));
       this.active.set(thread.id,{promise,abort});
     }
-    for(const result of this.store.results()){
+    const resultPage=this.store.dueResults(Date.now(),this.resultCursor);this.resultCursor=resultPage.next;
+    for(const result of resultPage.items){
       const pending=this.persistentRouter?this.store.routerSessions.pendingTurns(result.roomId)[0]:undefined;
       const ownsPending=pending?.inputs.some(input=>input.kind==='result'&&input.id===result.id||input.kind==='timer'&&pending.trigger.key.startsWith(result.id+':'));
       if(result.dueAt>Date.now()||(this.resultRetryAt.get(result.id)??0)>Date.now()||this.resultActive.has(result.id)
@@ -1115,7 +1116,7 @@ export class Coordinator {
         delivery.status='sending';delivery.attempts++;delivery.attemptId=randomUUID();delete delivery.reason;
         this.store.transaction(()=>{this.store.saveOutbox(row);this.store.deliveryAttempt(row,'started',undefined,file.artifactId,delivery.attemptId,delivery.attempts);});
         let receipt:SendReceipt;
-        try{receipt=await this.publisher.uploadFile(row.message.roomId,file,`${row.id}:file:${file.artifactId}`);}
+        try{receipt=await this.publisher.uploadFile(row.message.roomId,file,`${row.id}:file:${file.artifactId}`,row.id);}
         catch{receipt={status:'unknown',reason:'file_upload_error'};}
         delivery.status=receipt.status==='deferred'?'pending':receipt.status;
         if(receipt.status==='deferred')delivery.attempts--;
@@ -1155,7 +1156,8 @@ export class Coordinator {
   }
   private async performDispatch(){
     if(this.dispatching)return;this.dispatching=true;
-    try{for(const row of this.store.outbox('pending')){
+    try{const page=this.store.dueOutbox(Date.now(),this.deliveryCursor);this.deliveryCursor=page.next;
+    for(const row of page.items){
       if(this.stopped)break;
       if(row.dueAt>Date.now())continue;
       if(!await this.prepareReplyPreferences(row,()=>this.registerSend(row)))continue;
