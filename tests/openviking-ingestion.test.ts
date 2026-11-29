@@ -145,6 +145,13 @@ async function advanceBatchClock(ms: number) {
 }
 
 describe('OpenViking live accumulation window', () => {
+  it('reads the current source boundary once per notification and still validates explicit targets',()=>{
+    const store=openStore(),http=new SessionHttp(),ingestion=worker(store,http);
+    const latest=add(store,'one'),read=vi.spyOn(store.roomMemory,'latestSeq');
+    ingestion.notify('room');expect(read).toHaveBeenCalledTimes(1);
+    expect(()=>ingestion.notify('room',latest+1)).toThrow('beyond accepted sources');
+    expect(read).toHaveBeenCalledTimes(2);
+  });
   it('defaults to five minutes from receipt and groups later messages and replies without extending the deadline', async () => {
     batchingClock();
     const store = openStore(), http = new SessionHttp(), ingestion = worker(store, http, { batchWindowMs: undefined });

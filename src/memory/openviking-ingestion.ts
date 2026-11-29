@@ -123,9 +123,10 @@ export class OpenVikingIngestion {
     const latest = this.options.source.latestSeq(roomId);
     this.insert(this.liveKey(roomId), roomId, this.options.sharedMemory.account(roomId), 'live', latest, latest);
   }
-  notify(roomId: string, targetSeq = this.options.source.latestSeq(roomId)): void {
+  notify(roomId: string, targetSeq?:number): void {
     if (this.closed) return;
     const latest = this.options.source.latestSeq(roomId);
+    targetSeq??=latest;
     integer(targetSeq, 'target');
     if (targetSeq > latest) throw new Error('Ingestion target is beyond accepted sources');
     const key = this.liveKey(roomId);
