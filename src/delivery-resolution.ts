@@ -59,7 +59,7 @@ export class DeliveryService {
     if(thread&&(thread.ownerId!==actor.userId||thread.scheduledTask?.authority==='system'))throw new Error('无权操作此投递。');
     if(row.scheduleRunId){const run=this.schedules.getRun(row.scheduleRunId);if(!run||run.snapshot.authority==='system'||run.snapshot.ownerId!==actor.userId)throw new Error('系统投递须在后台处理。');}
   }
-  private related(row:OutboxRow){return this.store.outbox().filter(other=>other.resendOf===row.id&&!other.independentResend);}
+  private related(row:OutboxRow){return this.store.outboxReplacements(row.id).filter(other=>!other.independentResend);}
   private busy(row:OutboxRow){return [row,...this.related(row)].some(r=>r.status==='sending'||r.messageDelivery?.status==='sending'||r.fileDeliveries?.some(f=>f.status==='sending'));}
   query(actor:DeliveryActor,id:string){const row=this.get(id);this.authorize(actor,row);return this.summary(row);}
   list(actor:DeliveryActor,includeClosed=false){return this.store.outbox().filter(row=>{
@@ -93,7 +93,7 @@ export class DeliveryService {
   }
   summary(row:OutboxRow){return {id:row.id,status:row.status,text:row.message.text,originalScheduledAt:row.scheduleRunId?this.schedules.getRun(row.scheduleRunId)?.scheduledAt:undefined,resolutionVersion:row.resolutionVersion??0,closed:deliveryClosed(row),parts:deliveryParts(row),note:deliveryClosed(row)?'本次交付已结案，原平台回执保留；后续计划仍需明确恢复。':'仍有未处理项目，请逐项核对、补发或放弃。'};}
   outstanding(runId:string):boolean|undefined {
-    const root=this.store.outbox().find(row=>row.scheduleRunId===runId&&!row.resendOf);
+    const root=this.store.outboxForScheduleRun(runId).find(row=>!row.resendOf);
     return root?(!deliveryClosed(root)||this.related(root).some(row=>row.status==='sending'||row.status==='pending')):undefined;
   }
   private reconcileSchedule(row:OutboxRow){if(row.scheduleRunId)this.schedules.resolveDeliveryBlock(row.scheduleRunId);}
