@@ -1,5 +1,5 @@
 import {createHash,randomUUID} from 'node:crypto';
-import {existsSync,mkdirSync,readFileSync,renameSync,writeFileSync,statfsSync,lstatSync,promises as fs} from 'node:fs';
+import {existsSync,mkdirSync,readFileSync,renameSync,writeFileSync,statfsSync,lstatSync,rmSync,promises as fs} from 'node:fs';
 import {join,resolve,sep,dirname,parse} from 'node:path';
 import type {Config} from './config.js';
 import type {Store} from './store.js';
@@ -38,6 +38,7 @@ export class AttachmentService {
   private readonly busy=new Set<string>();
   private readonly downloads=new Map<string,Promise<Attachment>>();
   private lastSweep=0;
+  private sweepTask?:Promise<void>;
   constructor(readonly config:Config,readonly store:Store,private readonly fetchFile?:(attachment:Attachment,roomId:string,signal:AbortSignal)=>Promise<Buffer>,private readonly resolveUrl?:(roomId:string,attachment:Attachment)=>Promise<string|undefined>){
     this.root=join(config.stateDir,'attachments');this.manifest=join(this.root,'manifest.json');
     mkdirSync(this.root,{recursive:true,mode:0o700});
@@ -200,32 +201,53 @@ export class AttachmentService {
     for(const thread of ['queued','running','needs_input'].flatMap(status=>this.store.threadsInStatus(status as 'queued'|'running'|'needs_input'))){
       ids.add('thread:'+thread.id);for(const input of this.store.inputs(thread.id))for(const message of [input.message,...input.contextMessages??[]])message.attachments.forEach(add);
     }
-    for(const row of this.store.db.prepare('SELECT data FROM schedules').all()){
+    for(const row of this.store.db.prepare("SELECT data FROM schedules WHERE status IN ('active','paused','blocked')").all()){
       const s=JSON.parse(String(row.data));if(['active','paused','blocked'].includes(s.status)&&(!s.expiresAt||s.expiresAt>=Date.now())&&(s.maxRuns===undefined||s.triggerCount<s.maxRuns))s.attachmentRefs?.forEach(add);
     }
     for(const row of this.store.db.prepare("SELECT data FROM schedule_runs WHERE status IN ('queued','running')").all())JSON.parse(String(row.data)).snapshot?.attachmentRefs?.forEach(add);
     for(const row of this.store.db.prepare("SELECT data FROM schedule_commands WHERE status IN ('pending','proposed')").all()){
       const c=JSON.parse(String(row.data));if(!c.expiresAt||c.expiresAt>=Date.now())(c.mutation.input??c.mutation.patch)?.attachmentRefs?.forEach(add);
     }
-    for(const row of this.store.outbox())if(['pending','sending'].includes(row.status)){row.message.files?.forEach(add);row.message.attachments?.forEach(add);}
+    for(const row of [...this.store.outbox('pending'),...this.store.outbox('sending')]){row.message.files?.forEach(add);row.message.attachments?.forEach(add);}
     for(const result of this.store.results()){result.report.fileAttachments?.forEach(add);result.report.attachments?.forEach(add);}
     return ids;
   }
-  async sweep(force=false){
-    const now=Date.now();if(!force&&now-this.lastSweep<3600000)return;this.lastSweep=now;
-    const ttl=(this.config.attachments?.retentionDays??7)*86400000;
-    for(const entry of this.files.values()){
-      if(this.busy.has(entry.id)||entry.state==='expired')continue;
-      if(entry.state==='available'&&!existsSync(entry.path)){entry.state='expired';continue;}
-      const protectedIds=this.protectedFiles();
-      if(entry.state==='available'&&(protectedIds.has(entry.attachmentId??'')||protectedIds.has(entry.artifactId??'')||protectedIds.has('thread:'+entry.threadId))){delete entry.releasedAt;continue;}
-      entry.releasedAt??=now;
-      if(entry.state==='available'&&now-entry.releasedAt<ttl)continue;
-      entry.state='deleting';this.save();
-      this.assertPath(entry.path);if(entry.temporary){this.assertPath(entry.temporary);await fs.rm(entry.temporary,{force:true});}
-      await fs.rm(entry.path,{force:true});entry.state='expired';
-    }
-    this.save();
+  sweep(force=false):Promise<void>{
+    if(this.sweepTask)return this.sweepTask;
+    const now=Date.now();if(!force&&now-this.lastSweep<3600000)return Promise.resolve();this.lastSweep=now;
+    const task=this.performSweep(now).catch(error=>{this.lastSweep=0;throw error;}).finally(()=>{if(this.sweepTask===task)this.sweepTask=undefined;});
+    this.sweepTask=task;return task;
   }
-  async close(){await Promise.allSettled([...this.downloads.values()]);await this.web.close();}
+  private async performSweep(now:number){
+    const ttl=(this.config.attachments?.retentionDays??7)*86400000,entries=this.files.values();
+    for(;;){
+      const batch:ManagedFile[]=[];
+      while(batch.length<32){const next=entries.next();if(next.done)break;if(next.value.state!=='expired'&&!this.busy.has(next.value.id))batch.push(next.value);}
+      if(!batch.length)return;
+      // Yield between bounded batches, then rebuild the protection snapshot under
+      // the write lock. No await separates final reference checks and unlink:
+      // another task/connection cannot add a reference in that interval.
+      await new Promise<void>(resolve=>setImmediate(resolve));
+      this.store.transaction(()=>{
+        const protectedIds=this.protectedFiles(),deleting:ManagedFile[]=[];
+        for(const entry of batch){
+          if(this.busy.has(entry.id)||entry.state==='expired')continue;
+          if(entry.state==='available'&&!existsSync(entry.path)){entry.state='expired';continue;}
+          if(entry.state==='available'&&(protectedIds.has(entry.attachmentId??'')||protectedIds.has(entry.artifactId??'')||protectedIds.has('thread:'+entry.threadId))){delete entry.releasedAt;continue;}
+          entry.releasedAt??=now;
+          if(entry.state==='available'&&now-entry.releasedAt<ttl)continue;
+          entry.state='deleting';deleting.push(entry);
+        }
+        // Persist the recovery intent once per batch, including staging remnants.
+        this.save();
+        try{
+          for(const entry of deleting){
+            this.assertPath(entry.path);if(entry.temporary){this.assertPath(entry.temporary);rmSync(entry.temporary,{force:true});}
+            rmSync(entry.path,{force:true});entry.state='expired';
+          }
+        }finally{if(deleting.length)this.save();}
+      });
+    }
+  }
+  async close(){await Promise.allSettled([...this.downloads.values(),...(this.sweepTask?[this.sweepTask]:[])]);await this.web.close();}
 }
