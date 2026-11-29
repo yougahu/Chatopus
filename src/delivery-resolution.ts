@@ -1,3 +1,4 @@
+import type {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
 import type {Store,OutboxRow,QueueCursor} from './store.js';
 import {roomMemoryAtomic} from './room-memory-store.js';
@@ -22,6 +23,14 @@ export function deliveryParts(row:OutboxRow):DeliveryPart[]{
 }
 export function deliveryClosed(row:OutboxRow):boolean {
   return row.status!=='sending'&&deliveryParts(row).every(part=>part.status==='sent'||!!part.resolution||['stale','failed'].includes(part.status));
+}
+/** Canonical overlap decision, shared by management and the incremental run index. */
+export function scheduledDeliveryOutstanding(db:DatabaseSync,runId:string):boolean|undefined {
+    const row=db.prepare("SELECT data FROM outbox WHERE json_extract(data,'$.scheduleRunId')=? AND COALESCE(json_extract(data,'$.resendOf'),'')='' ORDER BY due,rowid LIMIT 1").get(runId);
+    if(!row)return;
+    const root=JSON.parse(String(row.data)) as OutboxRow;
+    if(!deliveryClosed(root))return true;
+    return !!db.prepare("SELECT 1 FROM outbox WHERE json_extract(data,'$.resendOf')=? AND NOT COALESCE(json_extract(data,'$.independentResend'),0) AND status IN ('pending','sending') LIMIT 1").get(root.id);
 }
 export function threadDeliveryStatus(store:Store,threadId:string):string {
   const thread=store.thread(threadId);if(!thread)return '没有找到这个问题的处理记录。';
@@ -100,8 +109,7 @@ export class DeliveryService {
   }
   summary(row:OutboxRow){return {id:row.id,status:row.status,text:row.message.text,originalScheduledAt:row.scheduleRunId?this.schedules.getRun(row.scheduleRunId)?.scheduledAt:undefined,resolutionVersion:row.resolutionVersion??0,closed:deliveryClosed(row),parts:deliveryParts(row),note:deliveryClosed(row)?'本次交付已结案，原平台回执保留；后续计划仍需明确恢复。':'仍有未处理项目，请逐项核对、补发或放弃。'};}
   outstanding(runId:string):boolean|undefined {
-    const root=this.store.outboxForScheduleRun(runId).find(row=>!row.resendOf);
-    return root?(!deliveryClosed(root)||this.related(root).some(row=>row.status==='sending'||row.status==='pending')):undefined;
+    return scheduledDeliveryOutstanding(this.store.db,runId);
   }
   private reconcileSchedule(row:OutboxRow){if(row.scheduleRunId)this.schedules.resolveDeliveryBlock(row.scheduleRunId);}
   /** Called in the same transaction that saves an actual replacement receipt. */

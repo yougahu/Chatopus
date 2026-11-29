@@ -8,7 +8,7 @@ const room='qq:900:private:901',peer='901';
 const cleanup:Store[]=[];afterEach(()=>{for(const store of cleanup.splice(0))store.close();});
 function fixture(){
  const store=new Store(':memory:');cleanup.push(store);store.privateAccess=new PrivateChatAccess('900',{enabled:true,allowedUserIds:[peer]});
- const schedules=new ScheduledTaskService(store.db),service=new DeliveryService(store,schedules,'/tmp/unavailable-output-root');schedules.deliveryOutstanding=id=>service.outstanding(id);
+ const schedules=new ScheduledTaskService(store.db),service=new DeliveryService(store,schedules,'/tmp/unavailable-output-root');
  const source:GroupMessage={id:room+':source',platform:'qq',roomId:room,messageId:'1',authorId:peer,authorName:'Member',text:'已收到',timestamp:Date.now(),mentions:[],attachments:[],isMentioned:false,isAdmin:false};store.ingest(source);
  const actor={kind:'user' as const,roomId:room,userId:peer,sourceInputId:source.id};
  return {store,schedules,service,actor};

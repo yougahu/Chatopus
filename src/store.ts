@@ -70,6 +70,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS outbox_thread_due ON outbox(json_extract(data,'$.threadId'),due);
       CREATE INDEX IF NOT EXISTS outbox_resend_request ON outbox(room,json_extract(data,'$.resendRequestKey'),due);
       CREATE INDEX IF NOT EXISTS outbox_room_due ON outbox(room,due);
+      CREATE INDEX IF NOT EXISTS outbox_expiring ON outbox(status,json_extract(data,'$.deliveryExpiresAt')) WHERE status='pending';
       CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,status TEXT NOT NULL,data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS telemetry(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,at INTEGER NOT NULL,data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS telemetry_kind ON telemetry(kind,id);
@@ -370,6 +371,9 @@ export class Store {
       .all(...(room!==undefined?[room]:[]),...(before?[before.due,before.rowid]:[]),limit+1) as {rowid:number;due:number;data:string}[];
     const items=rows.slice(0,limit),last=items.at(-1);
     return {items:items.map(row=>decode<OutboxRow>(row)),...(rows.length>limit&&last?{next:{due:last.due,rowid:last.rowid}}:{})};
+  }
+  expiredOutbox(now:number):OutboxRow[]{
+    return this.db.prepare("SELECT data FROM outbox WHERE status='pending' AND json_extract(data,'$.deliveryExpiresAt')<? ORDER BY json_extract(data,'$.deliveryExpiresAt')").all(now).map(row=>decode<OutboxRow>(row));
   }
   outboxForScheduleRun(runId:string):OutboxRow[] {
     return this.db.prepare("SELECT data FROM outbox WHERE json_extract(data,'$.scheduleRunId')=? ORDER BY due").all(runId).map(x=>decode(x));

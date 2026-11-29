@@ -687,3 +687,25 @@ describe('private personal schedules',()=>{
   mode='missing';f.advance(5000);await f.coordinator.tick();await until(()=>f.service.get(ADMIN,plan.id).stateReason==='friend_unavailable');expect(f.runtime.workers).toHaveLength(0);
  });
 });
+
+it.each([true,false])('throttles expiration reads before database work with schedule execution %s',async enabled=>{
+ const f=fixture();f.config.scheduledTasks!.enabled=enabled;
+ const expire=vi.spyOn(f.service,'expiredDeliveries'),outbox=vi.spyOn(f.store,'expiredOutbox');
+ await f.coordinator.tick();
+ for(let i=0;i<9;i++){f.advance(100);await f.coordinator.tick();}
+ expect(expire).toHaveBeenCalledTimes(1);expect(outbox).toHaveBeenCalledTimes(1);
+ f.advance(100);await f.coordinator.tick();expect(expire).toHaveBeenCalledTimes(2);
+});
+it('expires the previous unattempted delivery before checking the next occurrence for overlap',async()=>{
+ const f=fixture();f.publisher.deferred=true;
+ const plan=f.service.create(ADMIN,task({executionKind:'reminder',catchUpWindowMs:HOUR_MS-100,scheduleSpec:{kind:'interval',anchorAt:Date.now()+1000,intervalMs:HOUR_MS}}),'next-period');
+ f.advance();const first=f.service.dispatchDue(run=>({outboxId:f.store.enqueue({roomId:ROOM,text:'Previous reminder'},{scheduleRunId:run.id})}))[0];
+ expect(f.store.outboxById(first.outboxId!)?.status).toBe('pending');
+ // Maintenance runs while the old delivery is still valid, then the next
+ // occurrence arrives only 500 ms later. Hold transport until the due tick.
+ const row=f.store.outboxById(first.outboxId!)!;row.dueAt=Date.now()+HOUR_MS;f.store.saveOutbox(row);
+ f.advance(HOUR_MS-500);await f.coordinator.tick();
+ f.advance(500);await f.coordinator.tick();
+ expect(f.store.outboxById(first.outboxId!)?.status).toBe('stale');
+ const next=f.service.runs(ADMIN,plan.id).items[0];expect(next.id).not.toBe(first.id);expect(next.reason).not.toBe('overlap');
+});

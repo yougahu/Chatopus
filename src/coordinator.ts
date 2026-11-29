@@ -64,8 +64,15 @@ export class Coordinator {
     store.privateAccess=this.privateAccess;
     this.attachments=new AttachmentService(config,store,undefined,publisher.privateFileUrl?.bind(publisher));
     this.scheduledTasks=new ScheduledTaskHost(config,store,publisher,this.privateAccess,this.attachments);
+    this.scheduledTasks.service.beforeDispatch=(runs,now)=>{
+      // Due/manual dispatch can fall between maintenance ticks. Recheck only
+      // this plan's outstanding runs before making the overlap decision.
+      for(const run of runs){
+        for(const row of store.outboxForScheduleRun(run.id))if(row.status==='pending'&&row.deliveryExpiresAt!==undefined&&now>row.deliveryExpiresAt)this.deliveryCurrent(row);
+        if(run.snapshot.deliveryMode!=='local'&&!run.outboxId&&!['queued','running'].includes(run.status)&&run.deliveryStatus==='pending'&&run.deliveryExpiresAt!==undefined&&now>run.deliveryExpiresAt)this.scheduledTasks.delivery(run.id,'stale');
+      }
+    };
     this.deliveries=new DeliveryService(store,this.scheduledTasks.service,join(config.stateDir,'workspaces'));
-    this.scheduledTasks.service.deliveryOutstanding=id=>this.deliveries.outstanding(id);
     publisher.setDeliveryGuard?.((key,roomId,deliveryId=key)=>{
       const row=store.outboxById(deliveryId);
       return !!row&&(key===row.id||!!row.message.files?.some(file=>key===row.id+':file:'+file.artifactId))&&row.message.roomId===roomId&&row.status==='sending'&&this.deliveryCurrent(row);
@@ -827,17 +834,21 @@ export class Coordinator {
     }
     return true;
   }
+  private lastScheduleMaintenance?:number;
   async tick() {
     if(this.stopped)return;
     this.refreshPrivatePolicy();
     await this.attachments.sweep();
     // Release expired, never-attempted deliveries before overlap checks for the
     // next period. In-flight and unknown platform operations keep their facts.
-    this.store.transaction(()=>{
-      for(const row of this.store.outbox('pending'))if(row.deliveryExpiresAt!==undefined&&Date.now()>row.deliveryExpiresAt)this.deliveryCurrent(row);
-      for(const run of this.scheduledTasks.service.activeRuns())if(run.snapshot.deliveryMode!=='local'&&!run.outboxId
-        &&!['queued','running'].includes(run.status)&&run.deliveryStatus==='pending'&&run.deliveryExpiresAt!==undefined&&Date.now()>run.deliveryExpiresAt)this.scheduledTasks.delivery(run.id,'stale');
-    });
+    const maintenanceNow=Date.now();
+    if(this.lastScheduleMaintenance===undefined||maintenanceNow-this.lastScheduleMaintenance>=1000||maintenanceNow<this.lastScheduleMaintenance){
+      this.store.transaction(()=>{
+        for(const row of this.store.expiredOutbox(maintenanceNow))this.deliveryCurrent(row);
+        for(const run of this.scheduledTasks.service.expiredDeliveries(maintenanceNow))this.scheduledTasks.delivery(run.id,'stale');
+      });
+      this.lastScheduleMaintenance=maintenanceNow;
+    }
     if(this.scheduleExecution)this.scheduledTasks.tick();
     this.reconcileScheduledCancellation();
     const queued=this.store.threadsInStatus('queued');

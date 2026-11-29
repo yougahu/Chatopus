@@ -221,7 +221,6 @@ export class AdminServer {
             const body=JSON.parse(raw);
             if(!body||Object.keys(body).some(k=>!['outboxId','decision','partIds','expectedResolutionVersion','key'].includes(k))||typeof body.outboxId!=='string'||!['received','abandon'].includes(body.decision)||!Number.isSafeInteger(body.expectedResolutionVersion)||body.expectedResolutionVersion<0||typeof body.key!=='string'||!body.key||body.key.length>200||body.partIds!==undefined&&(!Array.isArray(body.partIds)||body.partIds.length>5||body.partIds.some((p:unknown)=>typeof p!=='string')))throw new Error('投递操作字段无效。');
             store=new Store(join(this.config.stateDir,'state.sqlite'));const schedules=new ScheduledTaskService(store.db),deliveries=new DeliveryService(store,schedules,join(this.config.stateDir,'workspaces'));
-            schedules.deliveryOutstanding=id=>deliveries.outstanding(id);
             const value=deliveries.resolve({kind:'admin',id:'local-admin'},body);
             res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(value));
           }catch(error){res.writeHead(409,{'Content-Type':'application/json'});res.end(JSON.stringify({error:error instanceof Error?error.message:'投递结案失败。'}));}finally{store?.close();}return;
