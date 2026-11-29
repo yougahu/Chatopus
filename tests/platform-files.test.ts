@@ -32,6 +32,16 @@ async function setup(outputRoot?: string, actionTimeoutMs?: number) {
 }
 
 describe('QQ group file uploads', () => {
+  it('passes the explicit parent delivery to the final upload guard',async()=>{
+    const {root,file}=await artifact(),{adapter,client}=await setup(root);
+    const guard=vi.fn((key:string,room:string,parent?:string)=>parent==='parent'&&key==='parent:file:'+file.artifactId&&room==='qq:900:100');
+    adapter.setDeliveryGuard(guard);
+    client.on('message',raw=>{const packet=JSON.parse(raw.toString());client.send(JSON.stringify({echo:packet.echo,status:'ok',retcode:0,data:{file_id:'file-id'}}));});
+    const key='parent:file:'+file.artifactId;
+    expect((await adapter.uploadFile('qq:900:100',file,key,'parent')).status).toBe('sent');
+    expect(guard).toHaveBeenCalledWith(key,'qq:900:100','parent');
+    expect((await adapter.uploadFile('qq:900:100',file,key,'other')).reason).toBe('dedupe_key_conflict');
+  });
   it('transfers verified Markdown bytes with their display name and accepts a file receipt without a message ID', async () => {
     const { root, file, bytes } = await artifact(), { adapter, client } = await setup(root);
     const packets: any[] = [];

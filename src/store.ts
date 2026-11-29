@@ -33,6 +33,8 @@ export interface ReferenceResolution {
 }
 export interface InputContext { contextReplies?:BotReply[]; routingContext?:ThreadInput['routingContext'] }
 export type BindingResult='bound'|'existing'|'conflict';
+export interface QueueCursor {due:number;rowid:number}
+export interface QueuePage<T> {items:T[];next?:QueueCursor}
 const decode = <T>(row: unknown): T => JSON.parse((row as {data:string}).data);
 
 export class Store {
@@ -65,6 +67,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS outbox_resend_of ON outbox(json_extract(data,'$.resendOf'),due);
       CREATE INDEX IF NOT EXISTS outbox_room_sent ON outbox(room,status,json_extract(data,'$.sentAt'));
       CREATE INDEX IF NOT EXISTS outbox_platform_id ON outbox(room,status,json_extract(data,'$.platformMessageId'));
+      CREATE INDEX IF NOT EXISTS outbox_thread_due ON outbox(json_extract(data,'$.threadId'),due);
+      CREATE INDEX IF NOT EXISTS outbox_resend_request ON outbox(room,json_extract(data,'$.resendRequestKey'),due);
+      CREATE INDEX IF NOT EXISTS outbox_room_due ON outbox(room,due);
       CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,status TEXT NOT NULL,data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS telemetry(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,at INTEGER NOT NULL,data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS telemetry_kind ON telemetry(kind,id);
@@ -298,6 +303,7 @@ export class Store {
     this.telemetry('input_committed',{threadId:thread.id,sourceId:message.id,revision:input.revision,inputSeq:input.seq});return input;
   }
   inputs(threadId:string):ThreadInput[] { return this.db.prepare('SELECT data FROM inputs WHERE thread_id=? ORDER BY seq').all(threadId).map(x=>decode(x)); }
+  lastInput(threadId:string):ThreadInput|undefined {const row=this.db.prepare('SELECT data FROM inputs WHERE thread_id=? ORDER BY seq DESC LIMIT 1').get(threadId);return row?decode(row):undefined;}
   requirementSnapshot(threadId:string):WorkerReport['requirementSnapshot'] {
     const row=this.db.prepare("SELECT json_extract(data,'$.report.requirementSnapshot') AS snapshot FROM runs WHERE thread_id=? AND status='completed' AND json_type(data,'$.report.requirementSnapshot')='object' ORDER BY json_extract(data,'$.report.requirementSnapshot.throughInputSeq') DESC,rowid DESC LIMIT 1").get(threadId) as {snapshot:string}|undefined;
     return row?JSON.parse(row.snapshot):undefined;
@@ -332,6 +338,39 @@ export class Store {
     });
   }
   outbox(status?:string):OutboxRow[] { return (status?this.db.prepare('SELECT data FROM outbox WHERE status=? ORDER BY due').all(status):this.db.prepare('SELECT data FROM outbox ORDER BY due').all()).map(x=>decode(x)); }
+  outboxById(id:string,status?:string):OutboxRow|undefined {
+    const row=status===undefined?this.db.prepare('SELECT data FROM outbox WHERE id=?').get(id):this.db.prepare('SELECT data FROM outbox WHERE id=? AND status=?').get(id,status);
+    return row?decode(row):undefined;
+  }
+  outboxByResendRequest(room:string,key:string):OutboxRow|undefined {
+    const row=this.db.prepare("SELECT data FROM outbox WHERE room=? AND json_extract(data,'$.resendRequestKey')=? ORDER BY due,rowid LIMIT 1").get(room,key);return row?decode(row):undefined;
+  }
+  currentThreadDelivery(threadId:string,epoch:number,revision:number):OutboxRow|undefined {
+    const row=this.db.prepare("SELECT data FROM outbox WHERE json_extract(data,'$.threadId')=? AND json_extract(data,'$.epoch')=? AND json_extract(data,'$.revision')=? AND COALESCE(json_extract(data,'$.resultId'),'')!='' AND COALESCE(json_extract(data,'$.resendOf'),'')='' ORDER BY due DESC,rowid DESC LIMIT 1").get(threadId,epoch,revision);
+    return row?decode(row):undefined;
+  }
+  referencedReplies(room:string,ids:readonly string[],before:number):OutboxRow[] {
+    const statement=this.db.prepare("SELECT data FROM outbox WHERE room=? AND status='sent' AND json_extract(data,'$.platformMessageId')=? AND json_type(data,'$.sentAt') IN ('integer','real') AND json_extract(data,'$.sentAt')<=? ORDER BY due,rowid");
+    return [...new Set(ids)].flatMap(id=>statement.all(room,id,before).map(row=>decode<OutboxRow>(row)));
+  }
+  /** A cursor advances past temporarily blocked entries; callers wrap after the last page. */
+  private duePage<T>(table:'outbox'|'results',now:number,after?:QueueCursor,limit=100):QueuePage<T> {
+    if(!Number.isSafeInteger(limit)||limit<1||limit>1000)throw new Error('Invalid queue page size');
+    const rows=this.db.prepare(`SELECT rowid,due,data FROM ${table} WHERE status='pending' AND due<=?${after?' AND (due,rowid)>(?,?)':''} ORDER BY due,rowid LIMIT ?`)
+      .all(now,...(after?[after.due,after.rowid]:[]),limit+1) as {rowid:number;due:number;data:string}[];
+    const items=rows.slice(0,limit),last=items.at(-1);
+    return {items:items.map(row=>decode<T>(row)),...(rows.length>limit&&last?{next:{due:last.due,rowid:last.rowid}}:{})};
+  }
+  dueOutbox(now:number,after?:QueueCursor,limit=100){return this.duePage<OutboxRow>('outbox',now,after,limit);}
+  dueResults(now:number,after?:QueueCursor,limit=100){return this.duePage<ResultRow>('results',now,after,limit);}
+  outboxHistoryPage(room?:string,before?:QueueCursor,limit=100):QueuePage<OutboxRow> {
+    if(!Number.isSafeInteger(limit)||limit<1||limit>1000)throw new Error('Invalid history page size');
+    const clauses=[...(room!==undefined?['room=?']:[]),...(before?['(due,rowid)<(?,?)']:[])];
+    const rows=this.db.prepare(`SELECT rowid,due,data FROM outbox${clauses.length?' WHERE '+clauses.join(' AND '):''} ORDER BY due DESC,rowid DESC LIMIT ?`)
+      .all(...(room!==undefined?[room]:[]),...(before?[before.due,before.rowid]:[]),limit+1) as {rowid:number;due:number;data:string}[];
+    const items=rows.slice(0,limit),last=items.at(-1);
+    return {items:items.map(row=>decode<OutboxRow>(row)),...(rows.length>limit&&last?{next:{due:last.due,rowid:last.rowid}}:{})};
+  }
   outboxForScheduleRun(runId:string):OutboxRow[] {
     return this.db.prepare("SELECT data FROM outbox WHERE json_extract(data,'$.scheduleRunId')=? ORDER BY due").all(runId).map(x=>decode(x));
   }

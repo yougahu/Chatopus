@@ -101,7 +101,7 @@ interface PendingAction {
 /** OneBot reverse WS server; construction is inert, start() explicitly binds loopback. */
 export class OneBotAdapter implements PublisherPort {
   readonly privateAccess:PrivateChatAccess;
-  private deliveryGuard?:(key:string,roomId:string)=>boolean;
+  private deliveryGuard?:(key:string,roomId:string,deliveryId?:string)=>boolean;
   private friends=new Map<string,number>();
   private verifiedFileConnection?:WebSocket;
   private readonly groups: Set<string>;
@@ -270,15 +270,15 @@ export class OneBotAdapter implements PublisherPort {
   }
 
   /** The coordinator persists each file receipt before sending the next part. */
-  async uploadFile(roomId: string, file: OutgoingFile, dedupeKey: string): Promise<SendReceipt> {
+  async uploadFile(roomId: string, file: OutgoingFile, dedupeKey: string, deliveryId=dedupeKey): Promise<SendReceipt> {
     const room=this.allowedRoom(roomId);
     if(!room)return {status:'failed',reason:'invalid_room_scope'};
     if (!dedupeKey || !this.options.outputRoot) return { status: 'failed', reason: 'unsupported_output' };
     if (!object(file)) return { status: 'failed', reason: 'invalid_output_file' };
-    const snapshot = { ...file }, signature = JSON.stringify({ roomId, file: snapshot });
+    const snapshot = { ...file }, signature = JSON.stringify({ roomId, file: snapshot, deliveryId });
     const prior = this.uploads.get(dedupeKey);
     if (prior) return signature === prior.signature ? prior.promise : { status: 'failed', reason: 'dedupe_key_conflict' };
-    const promise = this.transmitFile(snapshot,room,dedupeKey);
+    const promise = this.transmitFile(snapshot,room,dedupeKey,deliveryId);
     this.uploads.set(dedupeKey, { signature, promise });
     const result = await promise;
     if (result.status === 'failed' || result.status === 'deferred') this.uploads.delete(dedupeKey);
@@ -286,7 +286,7 @@ export class OneBotAdapter implements PublisherPort {
     return result;
   }
 
-  private async transmitFile(file: OutgoingFile, room:QqConversation, key:string): Promise<SendReceipt> {
+  private async transmitFile(file: OutgoingFile, room:QqConversation, key:string,deliveryId:string): Promise<SendReceipt> {
     const roomId=formatQqRoomId(room),lease=room.kind==='private'?this.privateAccess.capture(roomId):undefined;
     let bytes: Buffer;
     try { bytes = await readOutgoingFile(file, this.options.outputRoot!); }
@@ -301,7 +301,7 @@ export class OneBotAdapter implements PublisherPort {
         if(!rel||rel.startsWith('..')||isAbsolute(rel))return {status:'failed',reason:'private_file_unsupported'};
         transportFile=target;
       }
-      if(!this.sendAllowed(roomId,key,lease))return {status:'failed',reason:'private_access_denied'};
+      if(!this.sendAllowed(roomId,key,lease,deliveryId))return {status:'failed',reason:'private_access_denied'};
       const data = await this.call(room.kind==='private'?'upload_private_file':'upload_group_file', { ...(room.kind==='private'?{user_id:room.peerId}:{group_id:room.groupId}), file: transportFile, name: file.name, upload_file: true });
       const fileId = typeof data.file_id === 'string' && data.file_id.trim() && data.file_id.length <= 1024 && !/[\x00-\x1f\x7f]/.test(data.file_id) ? data.file_id : undefined;
       return fileId ? { status: 'sent', platformFileId: fileId } : room.kind==='private'&&this.options.privateFiles?.receipt==='synchronous'?{status:'sent'}:{ status: 'unknown', reason: 'missing_file_id' };
@@ -359,7 +359,7 @@ export class OneBotAdapter implements PublisherPort {
     const room=parseQqRoomId(roomId);
     return room&&room.botId===this.options.selfId&&(room.kind==='private'?this.privateAccess.allows(roomId):this.groups.has(room.groupId))?room:undefined;
   }
-  setDeliveryGuard(guard:(key:string,roomId:string)=>boolean){this.deliveryGuard=guard;}
+  setDeliveryGuard(guard:(key:string,roomId:string,deliveryId?:string)=>boolean){this.deliveryGuard=guard;}
   private async verifyFileContract(){
     const contract=this.options.privateFiles,connection=this.connection;
     if(!contract||!connection)throw new Error('private_file_unsupported');
@@ -397,7 +397,7 @@ export class OneBotAdapter implements PublisherPort {
       this.seen.set(key,Date.now());while(this.seen.size>10000)this.seen.delete(this.seen.keys().next().value!);
     }finally{this.incoming.delete(key);}
   }
-  private sendAllowed(roomId:string,key:string,lease?:AccessLease){return !!this.allowedRoom(roomId)&&(!lease||this.privateAccess.valid(lease))&&(!this.deliveryGuard||this.deliveryGuard(key,roomId));}
+  private sendAllowed(roomId:string,key:string,lease?:AccessLease,deliveryId=key){return !!this.allowedRoom(roomId)&&(!lease||this.privateAccess.valid(lease))&&(!this.deliveryGuard||this.deliveryGuard(key,roomId,deliveryId));}
   async verifyFriend(roomId:string):Promise<boolean>{
     const room=this.allowedRoom(roomId);if(!room||room.kind!=='private')return false;
     const lease=this.privateAccess.capture(roomId),now=Date.now();

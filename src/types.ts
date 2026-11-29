@@ -79,9 +79,9 @@ export interface PublisherPort {
   privateFileUrl?(roomId:string,attachment:Attachment):Promise<string|undefined>;
   readonly privateAccess?:import('./private-chat.js').PrivateChatAccess;
   verifyFriend?(roomId:string):Promise<boolean>;
-  setDeliveryGuard?(guard:(key:string,roomId:string)=>boolean):void;
+  setDeliveryGuard?(guard:(key:string,roomId:string,deliveryId?:string)=>boolean):void;
   send(message: OutgoingMessage, dedupeKey: string): Promise<SendReceipt>;
-  uploadFile?(roomId: string, file: OutgoingFile, dedupeKey: string): Promise<SendReceipt>;
+  uploadFile?(roomId: string, file: OutgoingFile, dedupeKey: string, deliveryId?:string): Promise<SendReceipt>;
   resolveMemberRole?(roomId:string,memberId:string):Promise<{roleGroup:'group_admin'|'member'|'unknown';verifiedAt:number}>;
 }
 export type ThreadStatus = 'queued' | 'running' | 'needs_input' | 'idle' | 'failed' | 'cancelled';

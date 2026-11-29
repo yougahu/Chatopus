@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import type {Store,OutboxRow} from './store.js';
+import type {Store,OutboxRow,QueueCursor} from './store.js';
 import {roomMemoryAtomic} from './room-memory-store.js';
 import {parseQqRoomId} from './conversation.js';
 import type {ScheduledTaskService} from './scheduled-tasks/service.js';
@@ -35,8 +35,7 @@ export function threadDeliveryStatus(store:Store,threadId:string):string {
   if(thread.scheduledTask?.deliveryMode==='local')return '这个问题已经处理完了，结果已保存。';
   // Only the current result describes completion. Acknowledgements, status
   // replies and older revisions must not become a delivery history in chat.
-  const row=store.outbox().filter(row=>row.threadId===threadId&&row.resultId&&!row.resendOf
-    &&row.epoch===thread.epoch&&row.revision===thread.revision).at(-1);
+  const row=store.currentThreadDelivery(threadId,thread.epoch,thread.revision);
   if(!row)return '这个问题已经处理完了，回复还在准备中。';
   const pending=deliveryParts(row).filter(part=>part.status!=='sent'
     &&!['confirmed_received','resent'].includes(part.resolution?.reason??''));
@@ -49,7 +48,7 @@ export function deliveryText(row:OutboxRow):string {return `${row.id}：${delive
 /** Raw platform facts and human resolution are deliberately independent. */
 export class DeliveryService {
   constructor(readonly store:Store,readonly schedules:ScheduledTaskService,readonly outputRoot:string){}
-  private get(id:string){const row=this.store.outbox().find(row=>row.id===id);if(!row)throw new Error('投递不存在。');return row;}
+  private get(id:string){const row=this.store.outboxById(id);if(!row)throw new Error('投递不存在。');return row;}
   private authorize(actor:DeliveryActor,row:OutboxRow){
     if(actor.kind==='admin')return;
     const room=parseQqRoomId(row.message.roomId);
@@ -62,9 +61,17 @@ export class DeliveryService {
   private related(row:OutboxRow){return this.store.outboxReplacements(row.id).filter(other=>!other.independentResend);}
   private busy(row:OutboxRow){return [row,...this.related(row)].some(r=>r.status==='sending'||r.messageDelivery?.status==='sending'||r.fileDeliveries?.some(f=>f.status==='sending'));}
   query(actor:DeliveryActor,id:string){const row=this.get(id);this.authorize(actor,row);return this.summary(row);}
-  list(actor:DeliveryActor,includeClosed=false){return this.store.outbox().filter(row=>{
-      try{this.authorize(actor,row);return !row.resendOf&&row.kind!=='acknowledgement'&&(includeClosed||!deliveryClosed(row));}catch{return false;}
-  }).slice(-50).map(row=>({id:row.id,status:row.status,resolutionVersion:row.resolutionVersion??0,closed:deliveryClosed(row),threadId:row.threadId,scheduleRunId:row.scheduleRunId,parts:deliveryParts(row)}));}
+  list(actor:DeliveryActor,includeClosed=false){
+    const selected:OutboxRow[]=[];let cursor:QueueCursor|undefined;
+    do{
+      const page=this.store.outboxHistoryPage(actor.kind==='user'?actor.roomId:undefined,cursor);cursor=page.next;
+      for(const row of page.items){
+        try{this.authorize(actor,row);if(!row.resendOf&&row.kind!=='acknowledgement'&&(includeClosed||!deliveryClosed(row)))selected.push(row);}catch{/* Exclude inaccessible rows before limiting. */}
+        if(selected.length===50)break;
+      }
+    }while(cursor&&selected.length<50);
+    return selected.reverse().map(row=>({id:row.id,status:row.status,resolutionVersion:row.resolutionVersion??0,closed:deliveryClosed(row),threadId:row.threadId,scheduleRunId:row.scheduleRunId,parts:deliveryParts(row)}));
+  }
   resolve(actor:DeliveryActor,input:{outboxId:string;partIds?:string[];decision:'received'|'abandon';expectedResolutionVersion:number;key:string}){
     return roomMemoryAtomic(this.store.db,()=>{
       const row=this.get(input.outboxId);this.authorize(actor,row);
@@ -119,7 +126,7 @@ export class DeliveryService {
   async resend(actor:DeliveryActor,input:Parameters<DeliveryService['prepareResend']>[1]){return (await this.prepareResend(actor,input))();}
   async prepareResend(actor:DeliveryActor,input:{outboxId:string;key:string;confirmedUnknown?:boolean;all?:boolean}){
     let row=this.get(input.outboxId);this.authorize(actor,row);
-    const existing=this.store.outbox().find(r=>r.resendRequestKey===input.key&&r.message.roomId===row.message.roomId);if(existing){if(existing.resendOf!==row.id)throw new Error('重复补发请求内容不一致。');return ()=>existing.id;}
+    const existing=this.store.outboxByResendRequest(row.message.roomId,input.key);if(existing){if(existing.resendOf!==row.id)throw new Error('重复补发请求内容不一致。');return ()=>existing.id;}
     if(['pending','sending'].includes(row.status)||this.busy(row)||this.related(row).some(r=>r.status==='pending'))throw new Error('已有投递正在处理，请先查询状态。');
     if(row.reason==='private_access_denied')throw new Error('原投递已撤权作废，请重新提出请求。');
     const thread=row.threadId?this.store.thread(row.threadId):undefined;
@@ -137,7 +144,7 @@ export class DeliveryService {
       const currentThread=row.threadId?this.store.thread(row.threadId):undefined;
       if(row.reason==='private_access_denied'||currentThread&&(currentThread.status==='cancelled'||currentThread.epoch!==row.epoch||currentThread.revision!==row.revision))throw new Error('原结果已失效，请重新提出请求。');
       if(this.busy(row)||this.related(row).some(r=>r.status==='pending')||(row.resolutionVersion??0)!==version)throw new Error('投递已变化，请重新查询。');
-      const repeat=this.store.outbox().find(r=>r.resendRequestKey===input.key&&r.message.roomId===row.message.roomId);if(repeat)return repeat.id;
+      const repeat=this.store.outboxByResendRequest(row.message.roomId,input.key);if(repeat)return repeat.id;
       const body=parts.some(p=>p.id==='message'),id='resend-'+randomUUID();
       this.store.enqueue({...row.message,text:body?row.message.text:'',attachments:body?row.message.attachments:undefined,files,
         quoteReply:undefined,replyToMessageId:actor.kind==='user'?this.store.message(actor.sourceInputId)?.messageId:undefined},

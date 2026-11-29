@@ -17,6 +17,9 @@ const pollingQueries=[
   ['outbox_status_due',"SELECT data FROM outbox WHERE status='pending' ORDER BY due"],
   ['outbox_schedule_run',"SELECT data FROM outbox WHERE json_extract(data,'$.scheduleRunId')='run' ORDER BY due"],
   ['outbox_resend_of',"SELECT data FROM outbox WHERE json_extract(data,'$.resendOf')='original' ORDER BY due"],
+  ['outbox_thread_due',"SELECT data FROM outbox WHERE json_extract(data,'$.threadId')='thread' ORDER BY due"],
+  ['outbox_resend_request',"SELECT data FROM outbox WHERE room='room' AND json_extract(data,'$.resendRequestKey')='request' ORDER BY due"],
+  ['outbox_room_due',"SELECT data FROM outbox WHERE room='room' ORDER BY due"],
 ] as const;
 
 function expectIndexedPolling(store:Store){
