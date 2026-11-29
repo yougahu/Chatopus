@@ -39,6 +39,11 @@ export class RoomMemoryStore {
       CREATE TABLE IF NOT EXISTS room_memory_versions(room TEXT NOT NULL,epoch INTEGER NOT NULL,version INTEGER NOT NULL,covered_seq INTEGER NOT NULL,notes TEXT NOT NULL,source_digest TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(room,epoch,version));
       CREATE INDEX IF NOT EXISTS room_memory_versions_coverage ON room_memory_versions(room,epoch,covered_seq,version);
       CREATE TABLE IF NOT EXISTS room_memory_dirty(kind TEXT NOT NULL,source_id TEXT NOT NULL,PRIMARY KEY(kind,source_id));
+      CREATE TABLE IF NOT EXISTS room_memory_index_state(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,complete INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS room_memory_backfill(kind TEXT NOT NULL,source_id TEXT NOT NULL,received INTEGER NOT NULL,PRIMARY KEY(kind,source_id));
+      CREATE INDEX IF NOT EXISTS room_memory_backfill_order ON room_memory_backfill(received,kind,source_id);
+      CREATE TRIGGER IF NOT EXISTS room_memory_messages_inserted AFTER INSERT ON messages BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('message',NEW.id); END;
+      CREATE TRIGGER IF NOT EXISTS room_memory_replies_inserted AFTER INSERT ON outbox BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('reply',NEW.id); END;
       CREATE TRIGGER IF NOT EXISTS room_memory_messages_changed AFTER UPDATE OF data,room ON messages BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('message',OLD.id); END;
       CREATE TRIGGER IF NOT EXISTS room_memory_messages_deleted AFTER DELETE ON messages BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('message',OLD.id); END;
       CREATE TRIGGER IF NOT EXISTS room_memory_messages_identity_changed AFTER UPDATE OF id ON messages BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('message',OLD.id); INSERT OR IGNORE INTO room_memory_dirty VALUES('message',NEW.id); END;
@@ -46,7 +51,14 @@ export class RoomMemoryStore {
       CREATE TRIGGER IF NOT EXISTS room_memory_replies_deleted AFTER DELETE ON outbox BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('reply',OLD.id); END;
       CREATE TRIGGER IF NOT EXISTS room_memory_replies_identity_changed AFTER UPDATE OF id ON outbox BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('reply',OLD.id); INSERT OR IGNORE INTO room_memory_dirty VALUES('reply',NEW.id); END;
     `);
-    this.sync();
+    roomMemoryAtomic(this.db,()=>{
+      // Claim the migration before reading its progress, including across connections.
+      this.db.prepare('INSERT OR IGNORE INTO room_memory_index_state VALUES(1,1,0)').run();
+      const state=this.db.prepare('SELECT version,complete FROM room_memory_index_state WHERE id=1').get()!;
+      if(state.version!==1)throw new Error('Unsupported room memory index version');
+      if(!state.complete&&!this.db.prepare('SELECT 1 FROM room_memory_backfill LIMIT 1').get())this.enqueueMissingSources();
+    });
+    this.finishBackfill();this.sync();
   }
   private epoch(room:string):number {
     this.db.prepare('INSERT OR IGNORE INTO room_memory_meta(room,epoch) VALUES(?,0)').run(room);
@@ -87,20 +99,43 @@ export class RoomMemoryStore {
   indexMessage(id:string){this.index('message',id,new Set());}
   /** Pending/unknown/failed sends are not memories of something the bot said. */
   indexReply(id:string){this.index('reply',id,new Set());}
-  /** Backfill missing sources only; afterwards inspect changed rows, not every body.
-   * Ordering uses trusted receipt time (legacy fallback at), then kind/source ID. */
-  sync(room?:string):void {
+  private enqueueMissingSources(){
+    this.db.exec(`INSERT OR IGNORE INTO room_memory_backfill(kind,source_id,received)
+      SELECT 'message',m.id,COALESCE(m.received_at,m.at) FROM messages m
+      WHERE NOT EXISTS(SELECT 1 FROM room_memory_events e WHERE e.room=m.room AND e.kind='message' AND e.source_id=m.id)
+      UNION ALL
+      SELECT 'reply',o.id,json_extract(o.data,'$.sentAt') FROM outbox o
+      WHERE o.status='sent' AND json_type(o.data,'$.sentAt') IN ('integer','real')
+      AND NOT EXISTS(SELECT 1 FROM room_memory_events e WHERE e.room=o.room AND e.kind='reply' AND e.source_id=o.id)`);
+  }
+  private finishBackfill(){
+    while(!this.db.prepare('SELECT complete FROM room_memory_index_state WHERE id=1').get()?.complete){
+      roomMemoryAtomic(this.db,()=>{
+        this.db.prepare('UPDATE room_memory_index_state SET complete=complete WHERE id=1').run();
+        const rows=this.db.prepare('SELECT kind,source_id FROM room_memory_backfill ORDER BY received,kind,source_id LIMIT 256').all() as unknown as {kind:'message'|'reply';source_id:string}[];
+        const invalidated=new Set<string>(),remove=this.db.prepare('DELETE FROM room_memory_backfill WHERE kind=? AND source_id=?');
+        for(const row of rows){this.index(row.kind,row.source_id,invalidated);remove.run(row.kind,row.source_id);}
+        if(rows.length<256)this.db.prepare('UPDATE room_memory_index_state SET complete=1 WHERE id=1').run();
+      });
+    }
+  }
+  /** Explicit maintenance only. Existing sequence identities are never reset. */
+  repairMissingSources(){
+    roomMemoryAtomic(this.db,()=>{this.db.prepare('UPDATE room_memory_index_state SET complete=0 WHERE id=1').run();this.enqueueMissingSources();});
+    this.finishBackfill();this.sync();
+  }
+  /** Drain changes captured by source triggers, including writes from other connections. */
+  sync(_room?:string):void {
+    if(!this.db.prepare('SELECT 1 FROM room_memory_dirty LIMIT 1').get())return;
     roomMemoryAtomic(this.db,()=>{
+      this.db.prepare('UPDATE room_memory_index_state SET complete=complete WHERE id=1').run();
       const invalidated=new Set<string>();
-      for(const row of this.db.prepare('SELECT kind,source_id FROM room_memory_dirty ORDER BY kind,source_id').all() as unknown as {kind:'message'|'reply';source_id:string}[])this.index(row.kind,row.source_id,invalidated);
-      const rows=this.db.prepare(`SELECT kind,source_id FROM (
-        SELECT 'message' AS kind,m.id AS source_id,COALESCE(m.received_at,m.at) AS received FROM messages m
-        WHERE (? IS NULL OR m.room=?) AND NOT EXISTS(SELECT 1 FROM room_memory_events e WHERE e.room=m.room AND e.kind='message' AND e.source_id=m.id)
-        UNION ALL
-        SELECT 'reply' AS kind,o.id AS source_id,json_extract(o.data,'$.sentAt') AS received FROM outbox o
-        WHERE (? IS NULL OR o.room=?) AND o.status='sent' AND json_type(o.data,'$.sentAt') IN ('integer','real')
-        AND NOT EXISTS(SELECT 1 FROM room_memory_events e WHERE e.room=o.room AND e.kind='reply' AND e.source_id=o.id)
-      ) ORDER BY received,kind,source_id`).all(room??null,room??null,room??null,room??null) as unknown as {kind:'message'|'reply';source_id:string}[];
+      // New direct SQL sources retain the same receipt ordering as historical backfill.
+      const rows=this.db.prepare(`SELECT d.kind,d.source_id FROM room_memory_dirty d
+        LEFT JOIN messages m ON d.kind='message' AND m.id=d.source_id
+        LEFT JOIN outbox o ON d.kind='reply' AND o.id=d.source_id
+        ORDER BY CASE WHEN d.kind='message' THEN COALESCE(m.received_at,m.at) ELSE json_extract(o.data,'$.sentAt') END,d.kind,d.source_id`)
+        .all() as unknown as {kind:'message'|'reply';source_id:string}[];
       for(const row of rows)this.index(row.kind,row.source_id,invalidated);
     });
   }
