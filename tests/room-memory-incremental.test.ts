@@ -72,3 +72,12 @@ it('repairs explicitly missing sources without resetting existing sequence ident
  expect(store.roomMemory.events('room')[0]).toEqual(before);
  store.roomMemory.repairMissingSources();expect(store.roomMemory.events('room')).toHaveLength(2);
 });
+
+it('coalesces repeated direct UPSERTs before synchronization without uniqueness failures',()=>{
+ const store=open(),db=store.db,upsert=db.prepare('INSERT INTO messages(id,room,at,data,received_at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data');
+ for(const text of ['first','second','final'])upsert.run('changed','room',1,JSON.stringify(message('changed',text)),1);
+ expect(store.roomMemory.events('room').map(e=>e.text)).toEqual(['final']);
+ const replies=db.prepare('INSERT INTO outbox VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data');
+ for(const text of ['first','final'])replies.run('reply','room','sent',1,JSON.stringify({id:'reply',status:'sent',sentAt:2,message:{roomId:'room',text}}));
+ expect(store.roomMemory.events('room').at(-1)?.text).toBe('final');
+});

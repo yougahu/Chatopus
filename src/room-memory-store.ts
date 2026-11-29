@@ -42,15 +42,22 @@ export class RoomMemoryStore {
       CREATE TABLE IF NOT EXISTS room_memory_index_state(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,complete INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS room_memory_backfill(kind TEXT NOT NULL,source_id TEXT NOT NULL,received INTEGER NOT NULL,PRIMARY KEY(kind,source_id));
       CREATE INDEX IF NOT EXISTS room_memory_backfill_order ON room_memory_backfill(received,kind,source_id);
-      CREATE TRIGGER IF NOT EXISTS room_memory_messages_inserted AFTER INSERT ON messages BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('message',NEW.id); END;
-      CREATE TRIGGER IF NOT EXISTS room_memory_replies_inserted AFTER INSERT ON outbox BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('reply',NEW.id); END;
-      CREATE TRIGGER IF NOT EXISTS room_memory_messages_changed AFTER UPDATE OF data,room ON messages BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('message',OLD.id); END;
-      CREATE TRIGGER IF NOT EXISTS room_memory_messages_deleted AFTER DELETE ON messages BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('message',OLD.id); END;
-      CREATE TRIGGER IF NOT EXISTS room_memory_messages_identity_changed AFTER UPDATE OF id ON messages BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('message',OLD.id); INSERT OR IGNORE INTO room_memory_dirty VALUES('message',NEW.id); END;
-      CREATE TRIGGER IF NOT EXISTS room_memory_replies_changed AFTER UPDATE OF data,status,room ON outbox BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('reply',OLD.id); END;
-      CREATE TRIGGER IF NOT EXISTS room_memory_replies_deleted AFTER DELETE ON outbox BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('reply',OLD.id); END;
-      CREATE TRIGGER IF NOT EXISTS room_memory_replies_identity_changed AFTER UPDATE OF id ON outbox BEGIN INSERT OR IGNORE INTO room_memory_dirty VALUES('reply',OLD.id); INSERT OR IGNORE INTO room_memory_dirty VALUES('reply',NEW.id); END;
     `);
+    // Explicit UPSERT handling is required inside triggers: an outer source
+    // UPSERT can override INSERT OR IGNORE and otherwise fail on an already-dirty ID.
+    roomMemoryAtomic(this.db,()=>{
+      for(const [table,kind,prefix,columns] of [['messages','message','messages','data,room'],['outbox','reply','replies','data,status,room']] as const){
+        for(const [suffix,event,ids] of [
+          ['inserted','INSERT',['NEW']],['changed',`UPDATE OF ${columns}`,['OLD']],
+          ['deleted','DELETE',['OLD']],['identity_changed','UPDATE OF id',['OLD','NEW']],
+        ] as const){
+          const name=`room_memory_${prefix}_${suffix}`,existing=this.db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").get(name);
+          if(existing&&String(existing.sql).includes('ON CONFLICT DO NOTHING'))continue;
+          const body=ids.map(alias=>`INSERT INTO room_memory_dirty VALUES('${kind}',${alias}.id) ON CONFLICT DO NOTHING;`).join(' ');
+          this.db.exec(`DROP TRIGGER IF EXISTS ${name}; CREATE TRIGGER ${name} AFTER ${event} ON ${table} BEGIN ${body} END;`);
+        }
+      }
+    });
     roomMemoryAtomic(this.db,()=>{
       // Claim the migration before reading its progress, including across connections.
       this.db.prepare('INSERT OR IGNORE INTO room_memory_index_state VALUES(1,1,0)').run();
