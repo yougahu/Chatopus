@@ -49,6 +49,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,room TEXT NOT NULL,at INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,data TEXT NOT NULL,received_at INTEGER);
       CREATE INDEX IF NOT EXISTS messages_room ON messages(room,at);
       CREATE INDEX IF NOT EXISTS messages_room_status ON messages(room,status);
+      CREATE INDEX IF NOT EXISTS messages_status ON messages(status);
       CREATE TABLE IF NOT EXISTS decisions(id TEXT PRIMARY KEY,message_id TEXT,event TEXT NOT NULL,data TEXT NOT NULL,at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,room TEXT NOT NULL,status TEXT NOT NULL,updated INTEGER NOT NULL,data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS threads_status_updated ON threads(status,updated);
@@ -57,7 +58,11 @@ export class Store {
       CREATE INDEX IF NOT EXISTS inputs_message ON inputs(message_id);
       CREATE INDEX IF NOT EXISTS messages_platform_id ON messages(room,json_extract(data,'$.messageId'));
       CREATE TABLE IF NOT EXISTS results(id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,status TEXT NOT NULL,due INTEGER NOT NULL,data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS results_status_due ON results(status,due);
       CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,room TEXT NOT NULL,status TEXT NOT NULL,due INTEGER NOT NULL,data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS outbox_status_due ON outbox(status,due);
+      CREATE INDEX IF NOT EXISTS outbox_schedule_run ON outbox(json_extract(data,'$.scheduleRunId'),due);
+      CREATE INDEX IF NOT EXISTS outbox_resend_of ON outbox(json_extract(data,'$.resendOf'),due);
       CREATE INDEX IF NOT EXISTS outbox_room_sent ON outbox(room,status,json_extract(data,'$.sentAt'));
       CREATE INDEX IF NOT EXISTS outbox_platform_id ON outbox(room,status,json_extract(data,'$.platformMessageId'));
       CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,status TEXT NOT NULL,data TEXT NOT NULL);
@@ -327,6 +332,12 @@ export class Store {
     });
   }
   outbox(status?:string):OutboxRow[] { return (status?this.db.prepare('SELECT data FROM outbox WHERE status=? ORDER BY due').all(status):this.db.prepare('SELECT data FROM outbox ORDER BY due').all()).map(x=>decode(x)); }
+  outboxForScheduleRun(runId:string):OutboxRow[] {
+    return this.db.prepare("SELECT data FROM outbox WHERE json_extract(data,'$.scheduleRunId')=? ORDER BY due").all(runId).map(x=>decode(x));
+  }
+  outboxReplacements(outboxId:string):OutboxRow[] {
+    return this.db.prepare("SELECT data FROM outbox WHERE json_extract(data,'$.resendOf')=? ORDER BY due").all(outboxId).map(x=>decode(x));
+  }
   /** Read confirmed sends only, at the routing snapshot time. Legacy rows without a send time are omitted. */
   sentReplies(room:string,limit:number,before=Date.now()):BotReply[] {
     if(!Number.isInteger(limit)||limit<0)throw new Error('Invalid sent reply limit');

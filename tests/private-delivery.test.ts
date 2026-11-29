@@ -1,4 +1,4 @@
-import {afterEach,expect,it} from 'vitest';
+import {afterEach,expect,it,vi} from 'vitest';
 import {Store} from '../src/store.js';
 import {PrivateChatAccess} from '../src/private-chat.js';
 import {DeliveryService,deliveryClosed,deliveryParts,threadDeliveryStatus} from '../src/delivery-resolution.js';
@@ -14,6 +14,23 @@ function fixture(){
  return {store,schedules,service,actor};
 }
 const file=(id:string):OutgoingFile=>({kind:'file',artifactId:id,name:id+'.txt',file:'/tmp/unavailable-output-root/'+id,bytes:3,sha256:'a'.repeat(64)});
+it('checks scheduled delivery and replacement state without loading unrelated delivery history',()=>{
+ const {store,service}=fixture();
+ for(let i=0;i<200;i++)store.enqueue({roomId:room,text:'unrelated'},{id:'unrelated-'+i,scheduleRunId:'other-'+i,status:'sent'});
+ store.enqueue({roomId:room,text:'result'},{id:'root',scheduleRunId:'run',status:'sent'});
+ store.enqueue({roomId:room,text:'result'},{id:'independent',resendOf:'root',independentResend:true,status:'pending'});
+ const fullHistory=vi.spyOn(store,'outbox').mockImplementation(()=>{throw new Error('Full delivery history must not be polled');});
+ expect(service.outstanding('missing')).toBeUndefined();
+ expect(service.outstanding('run')).toBe(false);
+ store.enqueue({roomId:room,text:'result'},{id:'replacement',resendOf:'root',status:'pending'});
+ expect(service.outstanding('run')).toBe(true);
+ const replacement=store.outboxReplacements('root').find(row=>row.id==='replacement')!;
+ replacement.status='sent';store.saveOutbox(replacement);
+ expect(service.outstanding('run')).toBe(false);
+ const root=store.outboxForScheduleRun('run')[0];root.status='unknown';store.saveOutbox(root);
+ expect(service.outstanding('run')).toBe(true);
+ expect(fullHistory).not.toHaveBeenCalled();fullHistory.mockRestore();
+});
 it('keeps partial file delivery blocked until every remaining item is handled',()=>{
  const {store,service,actor}=fixture();store.enqueue({roomId:room,text:'',files:[file('A'),file('B')]},{id:'root',status:'unknown',fileDeliveries:[{artifactId:'A',status:'unknown',attempts:1},{artifactId:'B',status:'pending',attempts:0}]});
  const first=service.resolve(actor,{outboxId:'root',decision:'received',partIds:['A'],expectedResolutionVersion:0,key:'received-A'});
