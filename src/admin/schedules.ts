@@ -73,7 +73,7 @@ export class AdminSchedulesApi {
       const access=new PrivateChatAccess(this.config.qq.selfId,applied?JSON.parse(String(applied.data)).settings:this.config.qq.privateChat);
       const roomIds=[...this.config.qq.allowedGroupIds.map(id=>`qq:${this.config.qq.selfId}:${id}`),...access.rooms()];
       const service=new ScheduledTaskService(db,{...this.config.scheduledTasks,allowedRoomIds:roomIds});
-      const deliveries=new DeliveryService(store,service,join(this.config.stateDir,'workspaces'));service.deliveryOutstanding=id=>deliveries.outstanding(id);
+      const deliveries=new DeliveryService(store,service,join(this.config.stateDir,'workspaces'));
       service.validateExecution=schedule=>{
         if(isPrivateRoom(schedule.roomId)&&!access.allows(schedule.roomId))throw new ScheduleError('FORBIDDEN','private_access_denied',403);
         if(schedule.attachmentRefs?.length)new AttachmentService(this.config,store).validateCachedRefs(schedule.roomId,schedule.attachmentRefs);

@@ -1,3 +1,4 @@
+import {RunActivityIndex} from './activity-index.js';
 import {isPrivateRoom} from '../conversation.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
@@ -12,10 +13,9 @@ const inputSchema=z.strictObject({attachmentRefs:z.array(z.strictObject({sourceI
 const clone=<T>(value:T):T=>structuredClone(value);
 const canonical=(value:unknown):string=>JSON.stringify(value,(_key,item)=>item&&typeof item==='object'&&!Array.isArray(item)?Object.fromEntries(Object.entries(item).sort(([a],[b])=>a.localeCompare(b))):item);
 const decode=<T>(row:unknown):T=>JSON.parse((row as {data:string}).data);
-const activeStatuses=new Set(['active','paused','blocked']);
 let transactionSequence=0;
 export class ScheduledTaskService {
-  deliveryOutstanding?:(runId:string)=>boolean|undefined;
+  private readonly activity:RunActivityIndex;
   validateExecution?:(schedule:Schedule)=>void;
   readonly options:Required<Omit<ScheduleOptions,'allowedRoomIds'|'canAccessRoom'>> & Pick<ScheduleOptions,'allowedRoomIds'|'canAccessRoom'>;
   constructor(readonly db:DatabaseSync,options:ScheduleOptions={}){
@@ -27,6 +27,10 @@ export class ScheduledTaskService {
       CREATE INDEX IF NOT EXISTS schedules_owner ON schedules(room_id,owner_id,status);
       CREATE TABLE IF NOT EXISTS schedule_runs(id TEXT PRIMARY KEY,schedule_id TEXT NOT NULL REFERENCES schedules(id),trigger_key TEXT NOT NULL UNIQUE,status TEXT NOT NULL,thread_id TEXT UNIQUE,created_at INTEGER NOT NULL,data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS schedule_runs_plan ON schedule_runs(schedule_id,created_at);
+      CREATE INDEX IF NOT EXISTS schedule_runs_status ON schedule_runs(status,schedule_id);
+      CREATE INDEX IF NOT EXISTS schedule_runs_expiring ON schedule_runs(json_extract(data,'$.deliveryExpiresAt'))
+        WHERE status NOT IN ('queued','running') AND json_extract(data,'$.deliveryStatus')='pending'
+        AND COALESCE(json_extract(data,'$.snapshot.deliveryMode'),'room')!='local' AND COALESCE(json_extract(data,'$.outboxId'),'')='';
       CREATE TABLE IF NOT EXISTS schedule_commands(id TEXT PRIMARY KEY,idempotency_key TEXT NOT NULL UNIQUE,status TEXT NOT NULL,schedule_id TEXT,created_at INTEGER NOT NULL,data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS schedule_commands_status ON schedule_commands(status,created_at);
       CREATE TABLE IF NOT EXISTS schedule_access_policy(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,data TEXT NOT NULL);
@@ -35,6 +39,9 @@ export class ScheduledTaskService {
     const initialized=this.db.prepare('SELECT version FROM schedule_schema LIMIT 1').get();
     if(!initialized){this.db.exec('BEGIN IMMEDIATE');try{this.db.prepare('INSERT OR IGNORE INTO schedule_access_policy VALUES(1,1,?)').run(JSON.stringify({allowedRoleGroups:['group_admin','member'],version:1,updatedAt:this.now(),updatedBy:'initialization'}));this.db.prepare('INSERT INTO schedule_schema VALUES(1)').run();this.db.exec('COMMIT');}catch(error){this.db.exec('ROLLBACK');throw error;}}
     this.readPolicy();
+    this.activity=new RunActivityIndex(db);
+    db.function('schedule_private_room',value=>Number(isPrivateRoom(String(value))));
+    db.function('schedule_contains',(value,query)=>Number(String(value).toLowerCase().includes(String(query).toLowerCase())));
   }
   private now(){return this.options.now();}
   transaction<T>(fn:()=>T):T{
@@ -61,20 +68,45 @@ export class ScheduledTaskService {
   private manage(actor:ScheduleActor,s:Schedule){assertManageable(actor,s,this.readPolicy(),this.now(),this.options.roleMaxAgeMs);if(actor.kind==='user')this.permittedRoom(actor.roomId);}
   private save(s:Schedule){s.updatedAt=this.now();this.db.prepare('INSERT INTO schedules VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,next_run_at=excluded.next_run_at,version=excluded.version,data=excluded.data').run(s.id,s.roomId,s.ownerId,s.authority,s.status,s.nextRunAt,s.version,JSON.stringify(s));}
   private bounds(query:{offset?:number;limit?:number}){const offset=query.offset??0,limit=query.limit??25;if(!Number.isInteger(offset)||offset<0||offset>100000||!Number.isInteger(limit)||limit<1||limit>100)throw new ScheduleError('INVALID_PAGE','分页参数无效。');return {offset,limit};}
-  private page<T>(items:T[],query:{offset?:number;limit?:number}):SchedulePage<T>{const {offset,limit}=this.bounds(query),hasMore=offset+limit<items.length;return {items:items.slice(offset,offset+limit),total:items.length,hasMore,...(hasMore?{nextOffset:offset+limit}:{})};}
+  private queryPage<T>(table:'schedules'|'schedule_runs',where:string,args:(string|number)[],order:string,query:{offset?:number;limit?:number}):SchedulePage<T>{
+    const {offset,limit}=this.bounds(query);
+    // One read snapshot for the count and page, including concurrent admin writes.
+    const name='schedule_page_'+(++transactionSequence);this.db.exec(`SAVEPOINT ${name}`);
+    try{
+      const total=Number(this.db.prepare(`SELECT count(*) n FROM ${table} WHERE ${where}`).get(...args)?.n);
+      const items=this.db.prepare(`SELECT data FROM ${table} WHERE ${where} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...args,limit,offset).map(row=>decode<T>(row));
+      const hasMore=offset+limit<total;return {items,total,hasMore,...(hasMore?{nextOffset:offset+limit}:{})};
+    }finally{this.db.exec(`RELEASE ${name}`);}
+  }
   list(actor:ScheduleActor,query:ScheduleQuery={}):SchedulePage<Schedule & {canManage:boolean}>{
     this.bounds(query);if(actor.kind==='user'&&query.scope==='room_users'){this.fresh(actor);if(actor.accessKind==='private'||actor.roleGroup!=='group_admin')throw new ScheduleError('FORBIDDEN','仅获准的群主或管理员可查询本群用户任务。',403);}
-    const all=this.db.prepare('SELECT data FROM schedules ORDER BY rowid DESC').all().map(row=>decode<Schedule>(row));
-    const items=all.filter(s=>{
-      if(query.conversationKind&&(isPrivateRoom(s.roomId)?'private':'group')!==query.conversationKind)return false;
-      if(actor.kind==='user'&&(s.authority!=='user'||s.roomId!==actor.roomId||(query.scope!=='room_users'&&s.ownerId!==actor.memberId)))return false;
-      if(query.roomId&&query.roomId!==s.roomId||query.ownerId&&query.ownerId!==s.ownerId||query.authority&&query.authority!==s.authority||query.status&&query.status!==s.status)return false;
-      if(!query.includeEnded&&!query.status&&(!activeStatuses.has(s.status)||s.archivedAt))return false;
-      if(query.q&&!`${s.id} ${s.title}`.toLowerCase().includes(query.q.toLowerCase()))return false;
-      if(query.from!==undefined&&(s.nextRunAt===null||s.nextRunAt<query.from)||query.to!==undefined&&(s.nextRunAt===null||s.nextRunAt>query.to))return false;return true;
-    }).map(s=>({...s,canManage:this.canManage(actor,s)}));return this.page(items,query);
+    const clauses=['1'],args:(string|number)[]=[],add=(sql:string,value:string|number)=>{clauses.push(sql);args.push(value);};
+    if(query.conversationKind)add('schedule_private_room(room_id)=?',Number(query.conversationKind==='private'));
+    if(actor.kind==='user'){clauses.push("authority='user'");add('room_id=?',actor.roomId);if(query.scope!=='room_users')add('owner_id=?',actor.memberId);}
+    for(const [column,value] of [['room_id',query.roomId],['owner_id',query.ownerId],['authority',query.authority],['status',query.status]])if(value)add(`${column}=?`,value);
+    if(!query.includeEnded&&!query.status)clauses.push("status IN ('active','paused','blocked') AND NOT COALESCE(json_extract(data,'$.archivedAt'),0)");
+    if(query.q)add("schedule_contains(id || ' ' || json_extract(data,'$.title'),?)",query.q);
+    if(query.from!==undefined)add('next_run_at>=?',query.from);
+    if(query.to!==undefined)add('next_run_at<=?',query.to);
+    const page=this.queryPage<Schedule>('schedules',clauses.join(' AND '),args,'rowid DESC',query);
+    return {...page,items:page.items.map(s=>({...s,canManage:this.canManage(actor,s)}))};
   }
-  runs(actor:ScheduleActor,id:string,query:{offset?:number;limit?:number}={}){this.get(actor,id);return this.page(this.db.prepare('SELECT data FROM schedule_runs WHERE schedule_id=? ORDER BY created_at DESC,rowid DESC').all(id).map(row=>decode<ScheduleRun>(row)),query);}
+  runs(actor:ScheduleActor,id:string,query:{offset?:number;limit?:number}={}){this.get(actor,id);return this.queryPage<ScheduleRun>('schedule_runs','schedule_id=?',[id],'created_at DESC,rowid DESC',query);}
+  executionSchedules():Schedule[]{
+    this.activity.sync();
+    return this.db.prepare(`SELECT data FROM schedules WHERE id IN (
+      SELECT id FROM schedules WHERE status IN ('active','paused')
+      UNION SELECT schedule_id FROM schedule_run_activity)
+      AND status NOT IN ('cancelled','blocked') AND NOT COALESCE(json_extract(data,'$.archivedAt'),0)
+      ORDER BY rowid DESC`).all().map(row=>decode<Schedule>(row));
+  }
+  expiredDeliveries(now:number):ScheduleRun[]{
+    return this.db.prepare(`SELECT data FROM schedule_runs WHERE status NOT IN ('queued','running')
+      AND json_extract(data,'$.deliveryStatus')='pending'
+      AND COALESCE(json_extract(data,'$.snapshot.deliveryMode'),'room')!='local'
+      AND COALESCE(json_extract(data,'$.outboxId'),'')=''
+      AND json_extract(data,'$.deliveryExpiresAt')<? ORDER BY json_extract(data,'$.deliveryExpiresAt')`).all(now).map(row=>decode<ScheduleRun>(row));
+  }
   preview(spec:unknown,timezone=this.options.defaultTimezone,after=this.now(),count=5){return previewSchedule(spec,timezone,after,count,this.options.minIntervalMs);}
   private input(value:unknown):ScheduleInput{
     const parsed=inputSchema.safeParse(value);if(!parsed.success)throw new ScheduleError('INVALID_INPUT','任务字段无效。',400,{issues:parsed.error.issues.map(x=>({path:x.path.join('.'),message:x.message}))});
@@ -105,10 +137,12 @@ export class ScheduledTaskService {
   }
   create(actor:ScheduleActor,input:ScheduleInput,key:string){return this.transaction(()=>{const existing=this.existing(actor,key);if(existing?.receipt)return this.get(actor,existing.receipt.scheduleId);if(existing)throw new ScheduleError('COMMAND_STATE','该操作尚未提交或已拒绝。',409);const c=this.makeCommand(actor,{op:'create',input},key,'applied'),s=this.applyCreate(actor,input);c.receipt={scheduleId:s.id,version:s.version};this.saveCommand(c);return s;});}
   update(actor:ScheduleActor,id:string,expectedVersion:number,patch:Partial<ScheduleInput>,key:string){return this.transaction(()=>{const existing=this.existing(actor,key);if(existing?.receipt)return this.get(actor,existing.receipt.scheduleId);if(existing)throw new ScheduleError('COMMAND_STATE','该操作尚未提交或已拒绝。',409);const c=this.makeCommand(actor,{op:'update',id,expectedVersion,patch},key,'applied'),s=this.applyUpdate(actor,id,expectedVersion,patch);c.receipt={scheduleId:s.id,version:s.version};this.saveCommand(c);return s;});}
-  private runRows(id:string){return this.db.prepare('SELECT data FROM schedule_runs WHERE schedule_id=? ORDER BY rowid').all(id).map(row=>decode<ScheduleRun>(row));}
-  private isOutstanding(r:ScheduleRun){return ['queued','running'].includes(r.status)||(this.deliveryOutstanding?.(r.id)??['pending','sending','unknown','deferred'].includes(r.deliveryStatus??''));}
-  private outstanding(id:string){return this.runRows(id).filter(r=>this.isOutstanding(r));}
-  private cancelRuns(id:string,reason:string,queuedOnly=false){for(const r of this.runRows(id)){if(queuedOnly?r.status!=='queued':!this.outstanding(id).some(x=>x.id===r.id))continue;r.cancelRequestedAt=this.now();r.status='cancelled';r.reason=reason;r.finishedAt=this.now();if(r.deliveryStatus==='pending'||r.deliveryStatus==='deferred')r.deliveryStatus='stale';this.saveRun(r);}}
+  private isOutstanding(r:ScheduleRun){return this.activity.isOutstanding(r);}
+  private outstanding(id:string){return this.activity.runs(id);}
+  private cancelRuns(id:string,reason:string,queuedOnly=false){
+    const candidates=queuedOnly?this.db.prepare("SELECT data FROM schedule_runs WHERE schedule_id=? AND status='queued'").all(id).map(row=>decode<ScheduleRun>(row)):this.outstanding(id);
+    for(const r of candidates){r.cancelRequestedAt=this.now();r.status='cancelled';r.reason=reason;r.finishedAt=this.now();if(r.deliveryStatus==='pending'||r.deliveryStatus==='deferred')r.deliveryStatus='stale';this.saveRun(r);}
+  }
   private applyControl(actor:ScheduleActor,mutation:Exclude<ScheduleMutation,{op:'create'|'update'}>,command:ScheduleCommand){
     const s=this.raw(mutation.id);this.manage(actor,s);this.version(s.version,mutation.expectedVersion);const now=this.now();
     if(mutation.op==='resume'||mutation.op==='run_now')this.validateExecution?.(s);
@@ -119,7 +153,7 @@ export class ScheduledTaskService {
       command.status='pending';command.expiresAt=now+this.options.commandTtlMs;command.receipt={scheduleId:s.id,version:s.version};return;
     }
     if(mutation.op==='stop_run'){
-      const run=mutation.runId?this.getRun(mutation.runId):this.outstanding(s.id)[0];if(!run||run.scheduleId!==s.id||!this.outstanding(s.id).some(active=>active.id===run.id))throw new ScheduleError('RUN_NOT_FOUND','没有可停止的执行。',404);
+      const candidates=this.outstanding(s.id),run=mutation.runId?candidates.find(r=>r.id===mutation.runId):candidates[0];if(!run||run.scheduleId!==s.id)throw new ScheduleError('RUN_NOT_FOUND','没有可停止的执行。',404);
       run.cancelRequestedAt=now;run.status='cancelled';run.reason='stopped';run.finishedAt=now;if(run.deliveryStatus==='pending'||run.deliveryStatus==='deferred')run.deliveryStatus='stale';this.saveRun(run);command.receipt={scheduleId:s.id,version:s.version,runId:run.id};return;
     }
     if(mutation.op==='archive'){if(!['completed','cancelled'].includes(s.status))throw new ScheduleError('ACTIVE','请先取消尚未结束的计划。',409);s.archivedAt=now;}
@@ -160,7 +194,7 @@ export class ScheduledTaskService {
   private rejectPlanCommands(id:string){for(const row of this.db.prepare("SELECT data FROM schedule_commands WHERE schedule_id=? AND status IN ('pending','proposed')").all(id)){const c=decode<ScheduleCommand>(row);c.status='superseded';c.error='plan_cancelled';this.saveCommand(c);}}
   getRun(id:string):ScheduleRun|undefined{const row=this.db.prepare('SELECT data FROM schedule_runs WHERE id=?').get(id);return row?decode(row):undefined;}
   runForThread(id:string):ScheduleRun|undefined{const row=this.db.prepare('SELECT data FROM schedule_runs WHERE thread_id=?').get(id);return row?decode(row):undefined;}
-  activeRuns():ScheduleRun[]{return this.db.prepare("SELECT data FROM schedule_runs WHERE status IN ('queued','running') OR json_extract(data,'$.deliveryStatus') IN ('pending','sending','unknown','deferred')").all().map(row=>decode<ScheduleRun>(row)).filter(r=>this.isOutstanding(r));}
+  activeRuns():ScheduleRun[]{return this.activity.runs();}
   private saveRun(r:ScheduleRun){this.db.prepare('INSERT INTO schedule_runs VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,thread_id=excluded.thread_id,data=excluded.data').run(r.id,r.scheduleId,r.triggerKey,r.status,r.threadId??null,r.createdAt,JSON.stringify(r));}
   private newRun(s:Schedule,at:number,trigger:'automatic'|'manual',key:string):ScheduleRun{const old=this.db.prepare('SELECT data FROM schedule_runs WHERE trigger_key=?').get(key);if(old)return decode(old);return {id:'sr-'+randomUUID(),scheduleId:s.id,scheduleVersion:s.version,generation:s.generation,triggerKey:key,trigger,scheduledAt:at,createdAt:this.now(),status:'queued',deliveryExpiresAt:Math.min(at+s.catchUpWindowMs,s.expiresAt??Infinity),snapshot:clone(s)};}
   isRunValid(id:string){const run=this.getRun(id);if(!run||run.cancelRequestedAt||run.status==='cancelled'||run.status==='skipped')return false;const s=this.raw(run.scheduleId);if(s.status==='cancelled'||s.generation!==run.generation)return false;if(run.startedAt===undefined&&run.trigger!=='manual'&&(s.status!=='active'&&s.status!=='completed'||s.version!==run.scheduleVersion))return false;return true;}
@@ -208,7 +242,8 @@ export class ScheduledTaskService {
     s.status=ended?'completed':'paused';s.stateReason='delivery_resolved';s.nextRunAt=ended?null:next;s.version++;this.save(s);this.audit('delivery_resolved',{id:s.id,runId});
   });}
   revokeRoom(roomId:string){this.transaction(()=>{
-    for(const row of this.db.prepare('SELECT data FROM schedules WHERE room_id=?').all(roomId)){
+    this.activity.sync();
+    for(const row of this.db.prepare("SELECT data FROM schedules WHERE room_id=? AND (status IN ('active','paused','blocked') OR id IN (SELECT schedule_id FROM schedule_run_activity))").all(roomId)){
       const s=decode<Schedule>(row);if(['active','paused','blocked'].includes(s.status)){
         s.status='blocked';s.stateReason='private_access_denied';s.generation++;this.cancelRuns(s.id,'private_access_denied');this.save(s);
       }else this.cancelRuns(s.id,'private_access_denied');
@@ -218,5 +253,5 @@ export class ScheduledTaskService {
       if(c.actor.kind==='user'&&c.actor.roomId===roomId||c.mutation.op==='create'&&c.mutation.input.roomId===roomId||c.mutation.op!=='create'&&this.raw(c.mutation.id).roomId===roomId){c.status='superseded';c.error='private_access_denied';this.saveCommand(c);}
     }
   });}
-  disable(){this.transaction(()=>{for(const row of this.db.prepare("SELECT data FROM schedules WHERE status IN ('active','blocked','paused','completed')").all()){const s=decode<Schedule>(row);if(s.status==='paused'&&s.stateReason==='feature_disabled'&&!this.outstanding(s.id).length)continue;if(s.status==='completed'&&!this.outstanding(s.id).length)continue;s.status='paused';s.stateReason='feature_disabled';s.generation++;this.cancelRuns(s.id,'feature_disabled');this.rejectPlanCommands(s.id);this.save(s);}});}
+  disable(){this.transaction(()=>{this.activity.sync();for(const row of this.db.prepare("SELECT data FROM schedules WHERE id IN (SELECT id FROM schedules WHERE status IN ('active','blocked','paused') UNION SELECT schedule_id FROM schedule_run_activity) AND status IN ('active','blocked','paused','completed')").all()){const s=decode<Schedule>(row);if(s.status==='paused'&&s.stateReason==='feature_disabled'&&!this.outstanding(s.id).length)continue;if(s.status==='completed'&&!this.outstanding(s.id).length)continue;s.status='paused';s.stateReason='feature_disabled';s.generation++;this.cancelRuns(s.id,'feature_disabled');this.rejectPlanCommands(s.id);this.save(s);}});}
 }

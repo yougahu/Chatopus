@@ -199,14 +199,9 @@ export class ScheduledTaskHost {
     this.reconcileProposals();
     let current:Config|undefined;
     try{current=reloadAgentConfig(this.config).config;}catch{/* Invalid hot configuration must fence Worker execution. */}
-    for(let offset=0;;offset+=100){
-      const page=this.service.list(admin,{includeEnded:true,limit:100,offset});
-      for(const schedule of page.items){
-        if(schedule.status==='cancelled'||schedule.status==='blocked'||schedule.archivedAt)continue;
-        const reason=!current&&schedule.executionKind==='worker'?'configuration_unavailable':this.unavailable(schedule,current??this.config);
-        if(reason)this.service.block(schedule.id,reason,{cancelRunning:true});
-      }
-      if(!page.hasMore)break;
+    for(const schedule of this.service.executionSchedules()){
+      const reason=!current&&schedule.executionKind==='worker'?'configuration_unavailable':this.unavailable(schedule,current??this.config);
+      if(reason)this.service.block(schedule.id,reason,{cancelRunning:true});
     }
     this.service.dispatchCommands(this.materialize,now);this.service.dispatchDue(this.materialize,now);
   }
