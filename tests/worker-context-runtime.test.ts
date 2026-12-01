@@ -42,7 +42,7 @@ async function fixture(adapter:Adapter,domainOverrides:Partial<DomainSession>={}
   await mkdir(join(root,'personas'));await writeFile(join(root,'personas/default.md'),'# Test\n简短准确');
   const config=loadConfig(root,{stateDir:join(root,'state'),worker:{provider:'mock',model:'worker'},maxWorkerSteps:40});
   const native=await NativeAgentRuntime.create({root:join(root,'dsh'),adapters:{mock:adapter},compaction:false});
-  const runtime=await DshRuntime.create(config,{native,capabilityFactory:async()=>({tools:[],systemContext:'Test domain',finalizeAnswer:async answer=>answer,close:async()=>{},...domainOverrides})});
+  const runtime=await DshRuntime.create(config,{native,capabilityFactory:async()=>({tools:[],systemContext:'Test domain',close:async()=>{},...domainOverrides})});
   cleanup.push(()=>runtime.close());return {root,runtime};
 }
 function input(seq:number,text:string,kind:ThreadInput['kind']='supplement',authorId='owner'):ThreadInput {
@@ -90,18 +90,17 @@ describe('Worker context through real native tools and report validation',()=>{
     expect(JSON.stringify(corrective)).toContain('input_coverage_required');
   });
   it.each(['failed','ready'] as const)('cannot render domain receipts or attachments over an unread %s report',async status=>{
-    let finalized=0,imagesResolved=0,legacyFinalized=0,closed=0;
+    let resolved=0,imagesResolved=0,closed=0;
     const image={kind:'image' as const,artifactId:'unchecked-image',file:'/private/unchecked.png',mimeType:'image/png' as const,bytes:10,sha256:'a'.repeat(64)};
     const adapter=new Adapter(call=>text(report(userPayload(call),{status,shortAnswer:'未充分核对但成功率99%',images:['unchecked-image'],
       evidenceRefs:['unverified number'],openQuestions:['请重新发送已经保存的材料'],requirementState:{byAuthor:[{authorId:'owner',text:'预算10元',sourceSeqs:[1,90]}]}})));
     const {root,runtime}=await fixture(adapter,{
-      finalizeReport:async report=>{finalized++;return {...report,status:'ready',shortAnswer:'整理成功率99%',images:['unchecked-image'],attachments:[image]};},
-      finalizeAnswer:async()=>{legacyFinalized++;return '整理成功率99%';},
+      resolveTextResults:()=>{resolved++;return [];},
       resolveImages:async()=>{imagesResolved++;return [image];},close:async()=>{closed++;},
     });
     const result=await runtime.runWorker(request(root,longInputs()));
     expect(adapter.requests).toHaveLength(status==='failed'?1:2);
-    expect({finalized,legacyFinalized,imagesResolved,closed}).toEqual({finalized:0,legacyFinalized:0,imagesResolved:0,closed:1});
+    expect({resolved,imagesResolved,closed}).toEqual({resolved:0,imagesResolved:0,closed:1});
     expect(result).toMatchObject({status:'failed',shortAnswer:expect.stringContaining('已有任务材料的核对'),openQuestions:[],evidenceRefs:[]});
     expect(result.shortAnswer).not.toContain('99%');expect(result.images).toBeUndefined();expect(result.attachments).toBeUndefined();
     expect(result.requirementSnapshot).toBeUndefined();expect(result.requirementState).toBeUndefined();

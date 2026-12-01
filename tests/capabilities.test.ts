@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.js';
 import { confinedPath } from '../src/tools/paths.js';
-import { createCapabilitySession, loadExtensions, validateRoutingExtensions, type CapabilityConfig, type CapabilityContext, type CapabilitySession } from '../src/capabilities.js';
+import { createCapabilitySession, capabilityRevision, validateCapabilities, type CapabilityConfig, type CapabilityContext, type CapabilitySession } from '../src/capabilities.js';
 import type { WorkerReport, RouteAction } from '../src/types.js';
 import { readOutgoingFile } from '../src/output-files.js';
 
@@ -15,18 +15,15 @@ const roots:string[]=[],sessions:CapabilitySession[]=[];
 afterEach(async()=>{for(const session of sessions.splice(0))await session.close().catch(()=>{});for(const root of roots.splice(0))await rm(root,{recursive:true,force:true});});
 async function fixture(){
   const root=await mkdtemp(join(tmpdir(),'chat-capabilities-'));roots.push(root);
-  const config:CapabilityConfig={root,skills:[],extensions:[],python:'python3'};
+  const config:CapabilityConfig={root,skills:[],mcpServers:[],python:'python3'};
   const context:CapabilityContext={threadId:'t-1',runId:'r-1',revision:2,workspace:join(root,'run'),artifactWorkspace:join(root,'artifacts'),historyWorkspace:join(root,'history'),question:'Read the document'};
   await mkdir(context.historyWorkspace!,{recursive:true});
   return {root,config,context};
 }
-async function extension(config:CapabilityConfig,id:string,source:string,options:Record<string,unknown>={}){
-  const file=join(config.root,id+'.mjs');await writeFile(file,source);config.extensions.push({id,module:file,options});
-}
 async function open(config:CapabilityConfig,context:CapabilityContext){const session=await createCapabilitySession(config,context);sessions.push(session);return session;}
 function tool(session:CapabilitySession,name:string){const value=session.tools.find(t=>t.name===name);if(!value)throw new Error('Missing tool '+name);return value;}
 function report(status:WorkerReport['status']='ready'):WorkerReport{return {threadId:'t-1',runId:'r-1',coveredInputSeq:1,basedOnRevision:2,status,shortAnswer:'Answer',assumptions:[],evidenceRefs:[],openQuestions:[]};}
-const base='tools:[],systemContext:"Example extension",async close(){}';
+
 
 describe('generic capability sessions',()=>{
   it('rejects local fetch and browser navigation before invoking their transports',async()=>{
@@ -43,7 +40,7 @@ describe('generic capability sessions',()=>{
   });
   it('keeps domain packages and skill identifiers outside the default host',async()=>{
     const {root}=await fixture(),config=loadConfig(root);
-    expect(config.skills).toEqual([]);expect(config.extensions).toEqual([]);
+    expect(config.skills).toEqual([]);expect(config.mcpServers).toEqual([]);
     const source=fileURLToPath(new URL('../src/',import.meta.url));
     const importsDomain=/(?:\b(?:from|import)\s+(?:brain_of_exile|poe_crafting)\b|from\s+["'][^"']*(?:brain_of_exile|poe_crafting)|(?:import|require)\s*\(?\s*["'][^"']*(?:brain_of_exile|poe_crafting)|["']poe-(?:chat-runtime|crafting|mechanics-and-data|terminology-translation|ninja|trade-link)["']|["']pob-mcp["'])/;
     const dependencies:string[]=[];
@@ -62,7 +59,7 @@ describe('generic capability sessions',()=>{
     expect(await tool(session,'skills_list').execute({})).toEqual([]);
     await tool(session,'artifact_write').execute({path:'answer.txt',text:'Hello'});
     expect(await tool(session,'resource_read').execute({root:'workspace',path:'answer.txt'})).toMatchObject({text:'Hello',truncated:false});
-    expect(await session.finalizeReport!(report())).toEqual(report());
+    expect('finalizeReport' in session).toBe(false);expect('prepareInputs' in session).toBe(false);
     expect(session.systemContext).not.toMatch(/PoE|crafting|PoB/i);
   });
   it('exposes only selected skill roots and protects them from writes',async()=>{
@@ -128,80 +125,47 @@ describe('generic capability sessions',()=>{
     await expect(session.resolveFiles!([])).rejects.toThrow('cancelled');
     expect(await readdir(context.workspace)).toEqual(['answer.md']);
   });
-  it('does not initialize extensions for an already cancelled run',async()=>{
-    const {root,config,context}=await fixture();const trace=join(root,'started');
-    await extension(config,'demo',`import{writeFile}from'node:fs/promises';export async function createSession(options){await writeFile(options.trace,'started');return{${base}}}`,{trace});
-    const abort=new AbortController();abort.abort(new Error('Task cancelled'));context.signal=abort.signal;
-    await expect(createCapabilitySession(config,context)).rejects.toThrow('cancel');
-    await expect(readFile(trace,'utf8')).rejects.toMatchObject({code:'ENOENT'});
-  });
-  it('closes earlier extensions if later initialization fails',async()=>{
-    const {root,config,context}=await fixture();const trace=join(root,'closed.txt');
-    await extension(config,'first',`import{appendFile}from'node:fs/promises';export async function createSession(options){return{tools:[],systemContext:'',async close(){await appendFile(options.trace,'closed\\n')}}}`,{trace});
-    await extension(config,'second',`export async function createSession(){throw new Error('Cannot initialize')}`);
-    await expect(createCapabilitySession(config,context)).rejects.toThrow('Cannot initialize');
-    expect(await readFile(trace,'utf8')).toBe('closed\n');
-  });
-  it('disposes once and forbids extension tool execution after close',async()=>{
-    const {root,config,context}=await fixture();const trace=join(root,'closed.txt');
-    await extension(config,'demo',`import{appendFile}from'node:fs/promises';export async function createSession(options){return{tools:[{name:'demo',description:'Test',inputSchema:{type:'object'},async execute(){return 'ran'}}],systemContext:'',async close(){await appendFile(options.trace,'closed\\n')}}}`,{trace});
-    const session=await open(config,context);expect(await tool(session,'demo').execute({})).toBe('ran');
+  it('does not launch MCP services until discovery and rejects cancelled sessions before launch',async()=>{
+    const {config,context}=await fixture();config.mcpServers=[{id:'demo',command:'/not-installed/mcp'}];
+    const session=await open(config,context);
+    expect(await tool(session,'mcp_tools').execute({})).toEqual([{id:'demo'}]);
+    const abort=new AbortController();abort.abort(new Error('Task cancelled'));
+    await expect(createCapabilitySession(config,{...context,signal:abort.signal})).rejects.toThrow('cancel');
     await session.close();await session.close();
-    expect(await readFile(trace,'utf8')).toBe('closed\n');
-    await expect(tool(session,'demo').execute({})).rejects.toThrow('closed');
+    await expect(tool(session,'mcp_tools').execute({server:'demo'})).rejects.toThrow('closed');
   });
-  it('forbids extension tools after host cancellation',async()=>{
-    const {config,context}=await fixture();const abort=new AbortController();context.signal=abort.signal;
-    await extension(config,'demo',`export async function createSession(){return{tools:[{name:'demo',description:'Test',inputSchema:{type:'object'},async execute(){return 'ran'}}],systemContext:'',async close(){}}}`);
-    const session=await open(config,context);abort.abort(new Error('Task cancelled'));
-    await expect(tool(session,'demo').execute({})).rejects.toThrow('cancel');
+  it('rejects duplicate registries without importing arbitrary modules',()=>{
+    expect(()=>validateCapabilities([],[{id:'same',command:'node'},{id:'same',command:'node'}])).toThrow('duplicate');
+    expect(()=>validateCapabilities([],[{id:'demo',command:'https://example.test/code'}])).toThrow('location');
   });
-  it('binds each extension to declared options and this run without passing host credentials',async()=>{
-    const {config,context}=await fixture();
-    await extension(config,'demo',`export async function createSession(options,context){return{${base},tools:[{name:'inspect',description:'Test',inputSchema:{type:'object'},async execute(){return{options,thread:context.threadId,run:context.runId,revision:context.revision,keys:Object.keys(context)}}}]}}`,{limit:4});
-    const session=await open({...config,memoryApiKey:'must-not-pass',apiKey:'must-not-pass'} as CapabilityConfig,context);
-    const result=await tool(session,'inspect').execute({});expect(result).toMatchObject({options:{limit:4},thread:'t-1',run:'r-1',revision:2});
-    expect(JSON.stringify(result)).not.toContain('must-not-pass');
+  it('changes the code fingerprint for script edits while ignoring mutable knowledge',async()=>{
+    const {root,config}=await fixture(),skill=join(root,'skill');await mkdir(join(skill,'scripts'),{recursive:true});await mkdir(join(skill,'knowledge'));
+    await writeFile(join(skill,'SKILL.md'),'Run scripts/count.py');await writeFile(join(skill,'scripts/count.py'),'print(1)');
+    config.skills=[{id:'count',path:skill}];const before=capabilityRevision(config);
+    await writeFile(join(skill,'knowledge/topic.md'),'updated evidence');expect(capabilityRevision(config)).toBe(before);
+    await writeFile(join(skill,'scripts/count.py'),'print(2)');expect(capabilityRevision(config)).not.toBe(before);
   });
-  it('rejects duplicate tool names and closes created extensions',async()=>{
-    const {root,config,context}=await fixture();const trace=join(root,'duplicate-close');
-    await extension(config,'demo',`import{writeFile}from'node:fs/promises';export async function createSession(options){return{systemContext:'',tools:[{name:'skills_list'}],async close(){await writeFile(options.trace,'closed')}}}`,{trace});
-    await expect(createCapabilitySession(config,context)).rejects.toThrow('Duplicate tool');expect(await readFile(trace,'utf8')).toBe('closed');
+  it('fingerprints external shared code without requiring a skill manifest',async()=>{
+    const {root,config}=await fixture(),code=join(root,'support');await mkdir(code);await writeFile(join(code,'stdio.mjs'),'export const version=1;');
+    config.mcpServers=[{id:'neutral',command:process.execPath,codeRoots:[code]}];const before=capabilityRevision(config);
+    await writeFile(join(code,'stdio.mjs'),'export const version=2;');expect(capabilityRevision(config)).not.toBe(before);
   });
-});
-
-describe('extension report and routing contracts',()=>{
-  it('allows extensions to narrow generic host tools without granting extra tools',async()=>{
-    const {config,context}=await fixture();
-    await extension(config,'demo',`export async function createSession(){return{${base},hostTools:['artifact_write','unknown']}}`);
-    const session=await open(config,context);expect(session.tools.map(tool=>tool.name)).toEqual(['artifact_write']);
-    await tool(session,'artifact_write').execute({path:'report.md',text:'Saved locally.'});
-    expect(await readFile(join(context.artifactWorkspace!,'report.md'),'utf8')).toBe('Saved locally.');
+  it('invalidates the capability fingerprint when the browser DNS policy changes',async()=>{
+    const {config}=await fixture();config.browser={command:'npx',args:['--yes','@playwright/mcp@0.0.85']};
+    const before=capabilityRevision(config);
+    config.browser.dns={mode:'doh-json',endpoint:'https://1.1.1.1/dns-query'};
+    expect(capabilityRevision(config)).not.toBe(before);
   });
-
-  it('rejects in-place changes to host report bindings without mutating the caller report',async()=>{
-    const {config,context}=await fixture();await extension(config,'demo',`export async function createSession(){return{${base},async finalizeReport(report){report.runId='other';return report}}}`);
-    const session=await open(config,context),original=report();
-    await expect(session.finalizeReport!(original)).rejects.toThrow('binding');expect(original).toEqual(report());
+  it('omits web and browser tools when operator permissions disable them',async()=>{
+    const {config,context}=await fixture();config.permissions={web:false,browser:false,memory:false};config.browser={command:'must-not-start',networkIsolation:'external'};
+    const session=await open(config,context);expect(session.tools.map(tool=>tool.name)).not.toContain('web_fetch');expect(session.tools.map(tool=>tool.name)).not.toContain('browser_call');
   });
-  it('rejects in-place promotion of a failed report to success',async()=>{
-    const {config,context}=await fixture();await extension(config,'demo',`export async function createSession(){return{${base},async finalizeReport(report){report.status='ready';return report}}}`);
-    const session=await open(config,context);await expect(session.finalizeReport!(report('failed'))).rejects.toThrow('failed');
-  });
-  it('propagates finalizer failures and does not silently publish the original report',async()=>{
-    const {config,context}=await fixture();await extension(config,'demo',`export async function createSession(){return{${base},async finalizeReport(){throw new Error('Evidence missing')}}}`);
-    const session=await open(config,context);await expect(session.finalizeReport!(report())).rejects.toThrow('Evidence missing');
-  });
-  it('validates registered routing data and rejects unknown namespaces',async()=>{
-    const {config}=await fixture();await extension(config,'demo',`export const routingFields={demo:{type:'object',properties:{required:{type:'boolean'}}}};export function validateRoutingMetadata(value){if(value.demo&&typeof value.demo.required!=='boolean')throw new Error('Invalid demo metadata')}export async function createSession(){return{${base}}}`);
-    const modules=await loadExtensions(config);
-    const action=(metadata:Record<string,unknown>):RouteAction=>({action:'open_thread',sourceMessageIds:['m'],subject:'Review document',routingMetadata:metadata});
-    expect(()=>validateRoutingExtensions([action({demo:{required:true}})],modules)).not.toThrow();
-    expect(()=>validateRoutingExtensions([action({demo:{required:'yes'}})],modules)).toThrow('Invalid');
-    expect(()=>validateRoutingExtensions([action({unknown:{required:true}})],modules)).toThrow('Unregistered');
-  });
-  it('cannot declare routing metadata while silently omitting runtime validation',async()=>{
-    const {config}=await fixture();await extension(config,'demo',`export const routingFields={demo:{type:'boolean'}};export async function createSession(){return{${base}}}`);
-    await expect((async()=>{const modules=await loadExtensions(config);validateRoutingExtensions([{action:'open_thread',sourceMessageIds:['m'],subject:'Review',routingMetadata:{demo:'not a boolean'}}],modules);})()).rejects.toThrow();
+  it('discovers only browser schemas the host can actually call',async()=>{
+    const {config,context}=await fixture();config.browser={command:'fixture-browser',networkIsolation:'external'};
+    const list=vi.spyOn(PrivateMcp.prototype,'list').mockResolvedValue([
+      {name:'browser_navigate',inputSchema:{type:'object'}},{name:'browser_evaluate',inputSchema:{type:'object'}},
+    ]);
+    try{const session=await open(config,context);expect(await tool(session,'browser_tools').execute({})).toEqual([{name:'browser_navigate',inputSchema:{type:'object'}}]);}
+    finally{list.mockRestore();}
   });
 });

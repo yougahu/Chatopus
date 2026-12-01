@@ -116,7 +116,7 @@ async function setup(routerUrl: string, workerUrl: string, beforeDomain:()=>Prom
   const runtime = await DshRuntime.create(config, { sharedMemory, capabilityFactory: async (config, options) => {
     domainCalls.push({ config, options });
     await beforeDomain();
-    return { tools: [], systemContext: 'Local inert domain', finalizeAnswer: async text => text, close: async () => {} };
+    return { tools: [], systemContext: 'Local inert domain', close: async () => {} };
   } });
   cleanup.push(() => runtime.close());
   return { root, config, runtime, domainCalls, write, disk: () => disk };
@@ -126,7 +126,7 @@ it('adds custom instructions by role and removes them on return to the default p
   const wire=await endpoint();
   const {runtime,root,write}=await setup(wire.baseUrl,wire.baseUrl);
   const business=structuredClone(DEFAULT_BUSINESS_SETTINGS);
-  business.profiles.custom={name:'Custom fixture',commonInstructions:'COMMON_SENTINEL',routerInstructions:'ROUTER_SENTINEL',workerInstructions:'WORKER_SENTINEL',skillIds:[],extensionIds:[]};
+  business.profiles.custom={name:'Custom fixture',commonInstructions:'COMMON_SENTINEL',routerInstructions:'ROUTER_SENTINEL',workerInstructions:'WORKER_SENTINEL',skillIds:[],mcpIds:[]};
   const prompts:string[][]=[];
   for(const [index,defaultProfile] of ['default','custom','default'].entries()){
     await write('router-key-a','worker-key-a',{business:{...business,defaultProfile}});
@@ -282,9 +282,9 @@ it('keeps business instructions, resources and member field policy fixed across 
     if(first){first=false;entered.resolve();await gate.promise;}
   },true);
   cleanup.push(async()=>gate.resolve());
-  const generic={name:'General',commonInstructions:'',routerInstructions:'',workerInstructions:'',skillIds:[],extensionIds:[],memoryFields:[]};
+  const generic={name:'General',commonInstructions:'',routerInstructions:'',workerInstructions:'',skillIds:[],mcpIds:[],memoryFields:[]};
   const profile=(version:'alpha'|'beta')=>({name:'Documents',commonInstructions:'common-'+version,routerInstructions:'router-'+version,
-    workerInstructions:'worker-'+version,skillIds:[version],extensionIds:[version+'-extension'],memoryFields:[version==='alpha'?'teamArea':'caseNumber']});
+    workerInstructions:'worker-'+version,skillIds:[version],mcpIds:[version+'-mcp'],memoryFields:[version==='alpha'?'teamArea':'caseNumber']});
   const business=(version:'alpha'|'beta')=>({defaultProfile:'general',roomProfiles:{room:'documents'},profiles:{general:generic,documents:profile(version)}});
   for(const id of ['alpha','beta']){
     await mkdir(join(root,id));await writeFile(join(root,id,'SKILL.md'),id+' documentation');
@@ -292,7 +292,7 @@ it('keeps business instructions, resources and member field policy fixed across 
   }
   await write('router-key-a','worker-key-a',{
     business:business('alpha'),skills:['alpha','beta'].map(id=>({id,path:join(root,id)})),
-    extensions:['alpha','beta'].map(id=>({id:id+'-extension',module:join(root,id+'.mjs')})),
+    mcpServers:['alpha','beta'].map(id=>({id:id+'-mcp',command:process.execPath,args:[join(root,id+'.mjs')]})),
     memory:{...config.memory,fields:[{key:'teamArea',label:'Team area',type:'text',maxLength:100},{key:'caseNumber',label:'Case number',type:'text',maxLength:100}]},
   });
   const oldRun=runtime.runWorker(workerRequest(root,'old-business','before-save','Summarize this document.'));
@@ -311,5 +311,5 @@ it('keeps business instructions, resources and member field policy fixed across 
   expect(newBody).not.toContain('worker-alpha');expect(newBody).not.toContain('teamArea');
   expect(otherBody).not.toMatch(/common-alpha|common-beta|teamArea|caseNumber/);
   expect(domainCalls.map(call=>call.config.skills.map(skill=>skill.id))).toEqual([['alpha'],['beta'],[]]);
-  expect(domainCalls.map(call=>call.config.extensions.map(extension=>extension.id))).toEqual([['alpha-extension'],['beta-extension'],[]]);
+  expect(domainCalls.map(call=>call.config.mcpServers.map(server=>server.id))).toEqual([['alpha-mcp'],['beta-mcp'],[]]);
 },15000);

@@ -8,12 +8,12 @@ import { parseEnv } from 'node:util';
 import { createHash } from 'node:crypto';
 import type { ModelSelection } from './types.js';
 import type { PiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai';
-import { validateCapabilities, type SkillSpec, type ExtensionSpec } from './capabilities.js';
-import { validateBusinessSettings, DEFAULT_BUSINESS_SETTINGS, type BusinessSettings } from './business-config.js';
+import { validateCapabilities, type SkillSpec, type McpServerSpec } from './capabilities.js';
+import { validateBusinessSettings, validateToolPermissions, DEFAULT_BUSINESS_SETTINGS, type BusinessSettings, type ToolPermissions } from './business-config.js';
 import { validateMemoryFieldDefinitions, CORE_MEMORY_FIELDS, type MemoryFieldDefinition } from './memory/types.js';
 import { validateBrowserConfig, type BrowserConfig } from './tools/public-browser.js';
 import type { ScheduleOptions } from './scheduled-tasks/types.js';
-import { validateAgentPlugins, type AgentPluginSpec } from './runtime/plugins.js';
+import { validateExecutionConfig, type ExecutionConfig } from './tools/execution.js';
 import { resolveRouterCompactionSettings, type RouterCompactionSettings } from './runtime/router-compaction-policy.js';
 
 export interface SharedMemoryConfig {
@@ -44,7 +44,8 @@ export interface Config {
   workerApiKey: string;
   providers?:Record<string,PiAiProviderProfile>;
   botCallNames:string[];
-  plugins?:AgentPluginSpec[];
+  execution?:ExecutionConfig;
+  permissions?:ToolPermissions;
   memory?:SharedMemoryConfig;
   memoryApiKey?:string;
   concurrency: number;
@@ -65,18 +66,29 @@ export interface Config {
   routerBatchSize: number;
   business?: BusinessSettings;
   skills: SkillSpec[];
-  extensions: ExtensionSpec[];
+  mcpServers: McpServerSpec[];
   python: string;
   browser?: BrowserConfig;
   qq: { enabled: boolean; selfId: string; accessToken: string; allowedGroupIds: string[]; host: string; port: number; imageCacheRoot?:string; privateChat?:PrivateChatSettings; privateFiles?:PrivateFileContract };
 }
-export function validateBusinessReferences(config:Pick<Config,'business'|'skills'|'extensions'|'memory'>):void {
+export function validateBusinessReferences(config:Pick<Config,'business'|'skills'|'mcpServers'|'memory'>):void {
   for(const profile of Object.values(config.business?.profiles??{})){
     for(const id of profile.skillIds)if(!config.skills.some(s=>s.id===id))throw new Error('Unregistered skill: '+id);
-    for(const id of profile.extensionIds)if(!config.extensions.some(e=>e.id===id&&e.enabled!==false))throw new Error('Unavailable extension: '+id);
+    for(const id of profile.mcpIds)if(!config.mcpServers.some(e=>e.id===id&&e.enabled!==false))throw new Error('Unavailable MCP server: '+id);
     const fields=[...CORE_MEMORY_FIELDS,...(config.memory?.fields??[])];
     for(const key of profile.memoryFields??[])if(!fields.some(field=>field.key===key))throw new Error('Unregistered member field: '+key);
   }
+}
+function resolveMcpEnvironment(servers:McpServerSpec[],env:NodeJS.ProcessEnv):McpServerSpec[] {
+  return servers.map(server=>{
+    if(server.enabled===false)return {...server};
+    const values={...server.env};
+    for(const [key,reference] of Object.entries(server.envFrom??{})) {
+      if(env[reference]===undefined)throw new Error('Missing MCP environment reference for '+server.id+': '+key);
+      values[key]=env[reference]!;
+    }
+    return {...server,env:values};
+  });
 }
 function readSettings(root:string) {
   const envFile=join(root,'.env'),configFile=join(root,'config.local.json');
@@ -106,6 +118,7 @@ export function agentSettingsRevision(root:string):string{return readSettings(ro
 /** Agent, business and capability configuration reloads for new calls; transport and storage stay fixed. */
 export function reloadAgentConfig(initial:Config):{config:Config;revision:string} {
   const {disk,env,revision}=readSettings(initial.root);
+  rejectLegacyCapabilities(disk);
   const localPath=(value:string)=>value.startsWith('~/')?join(homedir(),value.slice(2)):resolve(initial.root,value);
   const config:Config={...initial,
     router:modelDefaults('router',disk.router??initial.router),worker:modelDefaults('worker',disk.worker??initial.worker),
@@ -113,19 +126,23 @@ export function reloadAgentConfig(initial:Config):{config:Config;revision:string
     routerCompaction:resolveRouterCompactionSettings(disk.routerCompaction===undefined?initial.routerCompaction:disk.routerCompaction),
     business:disk.business??initial.business,
     skills:disk.skills===undefined?initial.skills:disk.skills.map((s:SkillSpec)=>({...s,path:localPath(s.path)})),
-    extensions:disk.extensions??initial.extensions,
+    mcpServers:disk.mcpServers??initial.mcpServers,
+    execution:disk.execution??initial.execution,
+    permissions:disk.permissions??initial.permissions,
     memory:initial.memory?{...initial.memory,fields:disk.memory?.fields??initial.memory.fields}:undefined,
     baseUrl:env.OPENAI_BASE_URL??disk.baseUrl??initial.baseUrl,apiKey:env.OPENAI_API_KEY??initial.apiKey,
   };
+  config.mcpServers=resolveMcpEnvironment(config.mcpServers,env);
   config.routerApiKey=roleCredential(config,'router',env);config.workerApiKey=roleCredential(config,'worker',env);
-  validateBusinessSettings(config.business??DEFAULT_BUSINESS_SETTINGS);
-  validateCapabilities(config.skills,config.extensions);validateMemoryFieldDefinitions(config.memory?.fields??[]);
+  validateBusinessSettings(config.business??DEFAULT_BUSINESS_SETTINGS);validateToolPermissions(config.permissions);
+  validateCapabilities(config.skills,config.mcpServers,config.execution);validateMemoryFieldDefinitions(config.memory?.fields??[]);
   validateBusinessReferences(config);validateModels(config);return {config,revision};
 }
 export function loadConfig(root = process.cwd(), overrides: Partial<Config> = {}): Config {
   root = resolve(root);
   const localPath=(value:string)=>value.startsWith('~/')?join(homedir(),value.slice(2)):resolve(root,value);
   const {env,disk}=readSettings(root);
+  rejectLegacyCapabilities(disk);rejectLegacyCapabilities(overrides);
   const config: Config = {
     root, stateDir: localPath(disk.stateDir ?? '.runtime'),
     router: modelDefaults('router',disk.router),
@@ -135,7 +152,8 @@ export function loadConfig(root = process.cwd(), overrides: Partial<Config> = {}
     routerApiKey:'',workerApiKey:'',
     providers: disk.providers,
     botCallNames: disk.botCallNames ?? ['机器人'],
-    plugins: disk.plugins ?? [],
+    execution: disk.execution,
+    permissions: disk.permissions,
     scheduledTasks:{enabled:false,defaultTimezone:'Asia/Shanghai',minIntervalMs:3_600_000,scanIntervalMs:1000,concurrency:1,
       maxPerOwner:20,maxPerRoom:100,maxSchedules:1000,failureThreshold:3,catchUpWindowMs:86_400_000,timeoutMs:3_600_000,
       commandTtlMs:300_000,roleMaxAgeMs:300_000,...disk.scheduledTasks},
@@ -163,7 +181,7 @@ export function loadConfig(root = process.cwd(), overrides: Partial<Config> = {}
     routerBatchSize: disk.routerBatchSize ?? 8,
     business: disk.business ?? structuredClone(DEFAULT_BUSINESS_SETTINGS),
     skills: (disk.skills??[]).map((skill:SkillSpec)=>({...skill,path:localPath(skill.path)})),
-    extensions: disk.extensions ?? [],
+    mcpServers: disk.mcpServers ?? [],
     python: disk.python ?? 'python3',
     browser: disk.browser,
     qq: { privateFiles:privateFileContract(disk.qq?.privateFiles),privateChat:privateChatSettings(disk.qq?.privateChat), enabled: disk.qq?.enabled ?? false, selfId: env.QQ_SELF_ID ?? disk.qq?.selfId ?? '',
@@ -172,6 +190,7 @@ export function loadConfig(root = process.cwd(), overrides: Partial<Config> = {}
       host: '127.0.0.1', port: disk.qq?.port ?? 8083 },
     ...overrides,
   };
+  config.mcpServers=resolveMcpEnvironment(config.mcpServers,env);
   config.qq={...config.qq,privateChat:privateChatSettings(config.qq.privateChat),privateFiles:privateFileContract(config.qq.privateFiles)};
   if(config.attachments){
     const a=config.attachments;
@@ -203,8 +222,8 @@ export function loadConfig(root = process.cwd(), overrides: Partial<Config> = {}
     config.memoryApiKey=overrides.memoryApiKey??env[memory.rootKeyEnv]??'';
     if(memory.enabled&&!config.memoryApiKey)throw new Error('OpenViking root API key is not configured');
   }
-  validateBusinessSettings(config.business??DEFAULT_BUSINESS_SETTINGS);
-  validateCapabilities(config.skills,config.extensions);
+  validateBusinessSettings(config.business??DEFAULT_BUSINESS_SETTINGS);validateToolPermissions(config.permissions);
+  validateCapabilities(config.skills,config.mcpServers,config.execution);
   validateMemoryFieldDefinitions(config.memory?.fields??[]);
   validateBusinessReferences(config);validateModels(config);
   config.routerCompaction=resolveRouterCompactionSettings(config.routerCompaction);
@@ -217,16 +236,21 @@ export function loadConfig(root = process.cwd(), overrides: Partial<Config> = {}
   config.workerInputScheduling=workerInputScheduling(config.workerInputScheduling);
   if(!Number.isInteger(config.routerBatchWindowMs)||config.routerBatchWindowMs<0)throw new Error('Invalid batch window');
   if(config.routerBatchSize>20)throw new Error('routerBatchSize must be at most 20');
-  validateAgentPlugins(config.plugins??[]);
+  validateExecutionConfig(config.execution);
   if(config.browser)validateBrowserConfig(config.browser);
   mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
   return config;
 }
+/** Old runtime modules must be migrated explicitly; never silently discard their behavior. */
+export function rejectLegacyCapabilities(value:Record<string,unknown>):void {
+  for(const key of ['extensions','plugins'])if(Object.hasOwn(value,key))throw new Error(`Unsupported legacy ${key}; run the skills/MCP configuration migration before starting`);
+}
 export function safeConfig(config: Config) {
-  const {apiKey,routerApiKey,workerApiKey,memoryApiKey,qq,browser,providers,plugins,extensions,...rest}=config;
-  return {...rest,memoryApiKeyConfigured:!!memoryApiKey,plugins:plugins?.map(p=>({module:p.module,scope:p.scope,enabled:p.enabled!==false})),
-    extensions:extensions.map(e=>({id:e.id,module:e.module,version:e.version,enabled:e.enabled!==false})),
-    browser:browser?{command:browser.command,args:browser.args,networkIsolation:browser.networkIsolation??'managed',envKeys:Object.keys(browser.env??{})}:undefined,
+  const {apiKey,routerApiKey,workerApiKey,memoryApiKey,qq,browser,providers,mcpServers,execution,...rest}=config;
+  return {...rest,memoryApiKeyConfigured:!!memoryApiKey,
+    mcpServers:mcpServers.map(s=>({id:s.id,description:s.description,version:s.version,enabled:s.enabled!==false,command:s.command,codeRoots:s.codeRoots,allowedTools:s.allowedTools,envKeys:Object.keys(s.env??{}),envFromKeys:Object.keys(s.envFrom??{})})),
+    execution:execution?{...execution,env:undefined,envKeys:Object.keys(execution.env??{})}:undefined,
+    browser:browser?{command:browser.command,args:browser.args,networkIsolation:browser.networkIsolation??'managed',dns:browser.dns??{mode:'system'},envKeys:Object.keys(browser.env??{})}:undefined,
     apiKeyConfigured:!!apiKey,routerApiKeyConfigured:!!routerApiKey,workerApiKeyConfigured:!!workerApiKey,
     providers:Object.fromEntries(Object.entries(providers??{}).map(([name,p])=>[name,{api:p.api,baseURL:p.baseURL,models:p.models?.map(m=>m.id),apiKeyEnv:p.apiKeyEnv}])),
     qq:{...qq,accessToken:qq.accessToken?'[configured]':''}};

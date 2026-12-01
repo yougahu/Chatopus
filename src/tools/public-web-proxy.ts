@@ -1,10 +1,19 @@
 import { createServer, request, type Server, type IncomingMessage, type OutgoingHttpHeaders } from 'node:http';
 import { connect, type Socket } from 'node:net';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { publicLookup, publicWebUrl, resolvePublicHost } from './public-network.js';
+import { createPublicLookup, publicResolver, publicWebUrl, resolvePublicHost, type PublicDnsConfig } from './public-network.js';
 
 /** HTTP/CONNECT egress for the trusted browser process, including redirects and subresources. */
 export class PublicWebProxy {
+  private readonly resolve;
+  private readonly lookup;
+  constructor(private readonly dns?:PublicDnsConfig){this.resolve=publicResolver(dns);this.lookup=createPublicLookup(this.resolve);}
+  private readonly failures:{host:string;reason:string}[]=[];
+  diagnostics(){return {dns:this.dns??{mode:'system'},failures:this.failures.map(failure=>({...failure}))};}
+  private failure(host:string,error:unknown){
+    this.failures.push({host:host.slice(0,253),reason:(error instanceof Error?error.message:String(error)).slice(0,500)});
+    if(this.failures.length>8)this.failures.shift();
+  }
   private server?: Server;
   private readonly sockets = new Set<Socket>();
   private readonly password = randomBytes(32).toString('hex');
@@ -34,12 +43,12 @@ export class PublicWebProxy {
       const hop = ['connection', 'proxy-connection', 'proxy-authorization', 'keep-alive', 'te', 'trailer', 'upgrade',
         ...String(req.headers.connection ?? '').split(',').map(name => name.trim().toLowerCase())];
       for (const name of hop) delete headers[name];
-      const upstream = request(url, { method: req.method, headers, lookup: publicLookup, agent: false }, response => {
+      const upstream = request(url, { method: req.method, headers, lookup: this.lookup, agent: false }, response => {
         res.writeHead(response.statusCode ?? 502, response.headers); response.pipe(res);
         response.on('error', () => res.destroy());
       });
       upstream.on('socket', socket => this.track(socket));
-      upstream.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end('Public web request failed'); });
+      upstream.on('error', error => { this.failure(url.hostname,error);if (!res.headersSent) res.writeHead(502); res.end('Public web request failed'); });
       res.on('close', () => upstream.destroy());
       req.on('error', () => upstream.destroy()); req.pipe(upstream);
     });
@@ -57,7 +66,7 @@ export class PublicWebProxy {
         const target = req.url ?? '';
         if (!/^(?:\[[0-9a-fA-F:]+\]|[^\s/:@?#]+):443$/.test(target)) throw new Error('Invalid CONNECT target');
         const url = publicWebUrl('https://' + target);
-        const [address] = await resolvePublicHost(url.hostname);
+        const [address] = await resolvePublicHost(url.hostname,this.resolve);
         if (this.closed || socket.destroyed) return;
         const upstream = this.track(connect({ host: address.address, family: address.family, port: 443 }));
         upstream.once('connect', () => {
@@ -65,9 +74,9 @@ export class PublicWebProxy {
           if (head.length) upstream.write(head);
           socket.pipe(upstream); upstream.pipe(socket);
         });
-        upstream.on('error', () => socket.destroy());
+        upstream.on('error', error => {this.failure(url.hostname,error);socket.destroy();});
         upstream.on('close', () => socket.destroy()); socket.on('close', () => upstream.destroy());
-      })().catch(() => socket.end('HTTP/1.1 403 Forbidden\r\n\r\n'));
+      })().catch(error => {this.failure((req.url??'').split(':')[0],error);socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');});
     });
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);

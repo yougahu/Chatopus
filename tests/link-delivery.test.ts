@@ -23,7 +23,9 @@ function fixture(withMemory=false){
  store.ingest(msg);const thread=store.createThread(msg,'link',true);thread.status='idle';store.saveThread(thread);
  const registry=new ReplyLinks({threadId:thread.id,runId:'run',revision:thread.revision});
  const url='https://example.test/search/H4sI_really_long_exact_URL_123',reference=registry.register(url),template='链接：\n'+reference;
- const id=store.enqueue({roomId:'room',replyToMessageId:'1',text:template},{threadId:thread.id,revision:thread.revision,epoch:thread.epoch,hostLinks:registry.resolve(template)});
+ const hostLinks=registry.resolve(template),resultId='result-run';
+ store.saveResult({id:resultId,threadId:thread.id,roomId:'room',epoch:thread.epoch,status:'queued',dueAt:0,deferrals:0,report:{threadId:thread.id,runId:'run',basedOnRevision:thread.revision,coveredInputSeq:1,status:'ready',shortAnswer:template,assumptions:[],evidenceRefs:[],openQuestions:[],hostLinks}});
+ const id=store.enqueue({roomId:'room',replyToMessageId:'1',text:template},{resultId,threadId:thread.id,revision:thread.revision,epoch:thread.epoch,hostLinks});
  cleanup.push(async()=>{await coordinator.close();store.close();rmSync(root,{recursive:true,force:true});});
  return {root,store,publisher,coordinator,refresh,url,reference,template,id};
 }

@@ -110,6 +110,7 @@ export interface ScheduledTaskBinding {
 }
 /** Host-created execution input. This is not a platform message or a new user instruction. */
 export interface ScheduledExecutionInput {
+  businessProfileId?:string;
   attachmentRefs?:import('./attachments.js').AttachmentRef[];
   kind:'scheduled';scheduleId:string;scheduleRunId:string;authority:'user'|'system';
   ownerId:string|null;roomId:string;title:string;instructions:string;scheduledAt:number;sourceRefs:string[];
@@ -144,8 +145,9 @@ export interface WorkerRequirementSnapshot extends WorkerRequirementState {
   inputDigest:string;
 }
 export interface WorkerReport {
-  /** Trusted extension receipts; stripped from model JSON, rendered only at delivery. */
+  /** Host-captured tool receipts; stripped from model JSON, rendered only at delivery. */
   hostLinks?:import('./tools/reply-links.js').ReplyLink[];
+  hostResultTexts?:import('./tools/tool-results.js').ToolTextReceipt[];
   /** Host-only baseline for refreshing unsent replies after explicit preference changes. */
   hostMemberMemory?:import('./memory/member-updates.js').MemberMemoryProjection[];
   threadId: string;

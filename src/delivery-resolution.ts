@@ -154,9 +154,10 @@ export class DeliveryService {
       if(this.busy(row)||this.related(row).some(r=>r.status==='pending')||(row.resolutionVersion??0)!==version)throw new Error('投递已变化，请重新查询。');
       const repeat=this.store.outboxByResendRequest(row.message.roomId,input.key);if(repeat)return repeat.id;
       const body=parts.some(p=>p.id==='message'),id='resend-'+randomUUID();
-      this.store.enqueue({...row.message,text:body?row.message.text:'',attachments:body?row.message.attachments:undefined,files,
+      this.store.enqueue({...row.message,text:body?(row.hostLinkTemplate??row.message.text):'',attachments:body?row.message.attachments:undefined,files,
         quoteReply:undefined,replyToMessageId:actor.kind==='user'?this.store.message(actor.sourceInputId)?.messageId:undefined},
-        {id,resendOf:row.id,resendActor:actor,resendRequestKey:input.key,independentResend:closed,resendParts:Object.fromEntries(parts.map(p=>[p.id,p.id])),resultId:row.resultId,associationThreadId:row.threadId??row.associationThreadId,hostLinks:row.hostLinks});
+        {id,resendOf:row.id,resendActor:actor,resendRequestKey:input.key,independentResend:closed,resendParts:Object.fromEntries(parts.map(p=>[p.id,p.id])),resultId:row.resultId,associationThreadId:row.threadId??row.associationThreadId,
+          ...(body?{hostLinks:row.hostLinks,hostResultTexts:row.hostResultTexts,hostLinkTemplate:row.hostLinkTemplate}:{})});
       this.store.telemetry('delivery_resend',{outboxId:row.id,replacementId:id,actor,partIds:parts.map(p=>p.id)});return id;
     });
   }

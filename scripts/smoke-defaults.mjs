@@ -20,7 +20,7 @@ try {
   const doctor = spawnSync(process.execPath, [...args, 'doctor'], { cwd: directory, env, encoding: 'utf8', timeout: 30_000 });
   assert.equal(doctor.status, 0, 'Default doctor must succeed');
   const result = JSON.parse(doctor.stdout);
-  assert.deepEqual(result.checks.skills, []); assert.deepEqual(result.checks.extensions, []);
+  assert.deepEqual(result.checks.skills, []); assert.deepEqual(result.checks.mcpServers, []);
   assert.equal(result.checks.routerApiConfigured, false); assert.equal(result.checks.workerApiConfigured, false);
   admin = spawn(process.execPath, [...args, 'admin', '--port', '0'], { cwd: directory, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
@@ -38,7 +38,7 @@ try {
   const get = path => fetch(url + path, { signal: AbortSignal.timeout(5_000) });
   const page = await get(''); assert.equal(page.status, 200); assert.match(await page.text(), /Chatopus/);
   const response = await get('/api/config'); assert.equal(response.status, 200); const config = await response.json();
-  assert.deepEqual(config.skills, []); assert.deepEqual(config.extensions, []); assert.deepEqual(config.plugins, []);
+  assert.deepEqual(config.skills, []); assert.deepEqual(config.mcpServers, []);
   assert.equal(config.stateDir, stateDir);
   await access(stateDir);
   await assert.rejects(access(join(directory, '.runtime')), { code: 'ENOENT' });
@@ -46,7 +46,7 @@ try {
   assert.equal(config.qq.enabled, false); assert.deepEqual(config.qq.allowedGroupIds, []);
   assert.equal(config.business.defaultProfile, 'default'); assert.deepEqual(config.business.roomProfiles, {});
   const profile = config.business.profiles.default;
-  assert.deepEqual(profile.skillIds, []); assert.deepEqual(profile.extensionIds, []);
+  assert.deepEqual(profile.skillIds, []); assert.deepEqual(profile.mcpIds, []);
   assert.ok(!profile.personaText && !profile.personaFile);
   assert.equal((await get('/.env')).status, 404);
   assert.equal((await fetch(url + '/api/config', { headers: { Origin: 'https://example.invalid' } })).status, 403);

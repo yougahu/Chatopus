@@ -13,12 +13,12 @@ function setup() {
   const root = mkdtempSync(join(tmpdir(), 'business-config-')); clean.push(() => rmSync(root, { recursive: true, force: true }));
   const stateDir = join(root, 'state'); mkdirSync(join(root, 'personas'));
   writeFileSync(join(root, 'personas/default.md'), '# 通用人格\n清晰自然。');
-  writeFileSync(join(root, 'config.local.json'), JSON.stringify({ concurrency: 7, memory: { namespace: 'existing-identity', fields: [{ key: 'documents.preference', label: '文档偏好', type: 'text', maxLength: 200 }] }, skills: [{ id: 'document-reader', path: './skills/reader' }], plugins: [{ module: 'fixture-module', options: { retained: true } }] }));
+  writeFileSync(join(root, 'config.local.json'), JSON.stringify({ concurrency: 7, memory: { namespace: 'existing-identity', fields: [{ key: 'documents.preference', label: '文档偏好', type: 'text', maxLength: 200 }] }, skills: [{ id: 'document-reader', path: './skills/reader' }], mcpServers: [{ id: 'registered-tool', command: 'fixture-command', env: { RETAINED: 'true' } }] }));
   return { root, stateDir };
 }
 function fixture() {
   const settings = structuredClone(DEFAULT_BUSINESS_SETTINGS);
-  settings.profiles.documents = { name: '文档助手', commonInstructions: '依据提供的文档作答。', routerInstructions: '文档对照任务交 Worker。', workerInstructions: '给出段落依据。', skillIds: ['document-reader'], extensionIds: [], memoryFields: ['documents.preference'] };
+  settings.profiles.documents = { name: '文档助手', commonInstructions: '依据提供的文档作答。', routerInstructions: '文档对照任务交 Worker。', workerInstructions: '给出段落依据。', skillIds: ['document-reader'], mcpIds: [], memoryFields: ['documents.preference'] };
   settings.roomProfiles['qq:1:2'] = 'documents'; return settings;
 }
 describe('business profiles', () => {
@@ -109,13 +109,13 @@ describe('business profiles', () => {
     const response = await fetch(new URL('/api/business-config', address));
     expect(response.status).toBe(200);
     const result = await response.json() as ReturnType<typeof readBusinessSettings>;
-    expect(result.catalog.skills).toEqual([]); expect(result.catalog.extensions).toEqual([]);
+    expect(result.catalog.skills).toEqual([]); expect(result.catalog.mcpServers).toEqual([]);
     expect(result.catalog.memoryFields.length).toBeGreaterThan(0);
     expect(result.catalog.memoryFields.every(field => field.core)).toBe(true);
     expect(Object.keys(result.settings.profiles)).toEqual(['default']);
     expect(result).not.toHaveProperty('personaDefault');
     const profile = resolveBusinessProfile(config, 'unbound-room');
-    expect(profile.skillIds).toEqual([]); expect(profile.extensionIds).toEqual([]);
+    expect(profile.skillIds).toEqual([]); expect(profile.mcpIds).toEqual([]);
     expect(profile.memoryFields ?? []).toEqual([]);
     expect(businessPrompt(profile, 'router')).toBe(''); expect(businessPrompt(profile, 'worker')).toBe('');
     expect(config.business?.profiles.default.personaFile).toBeUndefined();
@@ -146,15 +146,15 @@ describe('business profiles', () => {
     mkdirSync(join(root, 'skills/reader'), { recursive: true });
     writeFileSync(join(root, 'skills/reader/SKILL.md'), '---\nname: 文档阅读\ndescription: >-\n  读取并比较文档，\n  给出引用依据。\nprivate: header-secret\n---\nprivate-body-instructions');
     disk.apiKey = 'credential-secret';
-    disk.extensions = [
-      { id: 'document-tools', module: 'must-not-import-this-module', options: { apiKey: 'extension-secret' } },
-      { id: 'disabled-tools', module: './not-loaded.js', enabled: false },
+    disk.mcpServers = [
+      { id: 'document-tools', command: 'must-not-import-this-module', env: { API_KEY: 'extension-secret' } },
+      { id: 'disabled-tools', command: './not-loaded.js', enabled: false },
     ];
     disk.memory.fields[0].scopeKeys = ['document'];
     writeFileSync(file, JSON.stringify(disk));
     const result = readBusinessSettings(root);
     expect(result.catalog.skills).toEqual([{ id: 'document-reader', name: '文档阅读', description: '读取并比较文档， 给出引用依据。' }]);
-    expect(result.catalog.extensions).toEqual([{ id: 'document-tools', enabled: true }, { id: 'disabled-tools', enabled: false }]);
+    expect(result.catalog.mcpServers).toEqual([{ id: 'document-tools', enabled: true }, { id: 'disabled-tools', enabled: false }]);
     expect(result.catalog.memoryFields).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: 'preferredName', label: '称呼', core: true }),
       { id: 'documents.preference', label: '文档偏好', core: false, description: '记录一段文字；在启用此字段的业务中使用。' },
@@ -193,37 +193,37 @@ describe('business profiles', () => {
     const { root, stateDir } = setup(), file = join(root, 'config.local.json');
     const disk = JSON.parse(readFileSync(file, 'utf8'));
     disk.skills[0].description = 'Runtime skill description';
-    disk.extensions = [{ id: 'document-tools', module: 'fixture-module', enabled: false, options: { secret: 'private-option' } }];
+    disk.mcpServers = [{ id: 'document-tools', command: 'fixture-command', enabled: false, env: { SECRET: 'private-option' } }];
     writeFileSync(file, JSON.stringify(disk));
     const before = readBusinessSettings(root), runtime = loadConfig(root);
     disk.admin = { capabilityLabels: {
       skills: { 'document-reader': { name: ' 文档\n 阅读 ', description: ' 根据提供的资料\u0000 给出引用。 ', id: 'fake-id', path: 'private-path', options: { secret: 'private-label' } }, 'not-registered': { name: '不可注册能力' } },
-      extensions: { 'document-tools': { name: '文档工具', description: '查找并校验文档。', enabled: true, module: 'private-module' } },
+      mcpServers: { 'document-tools': { name: '文档工具', description: '查找并校验文档。', enabled: true, module: 'private-module' } },
     } };
     writeFileSync(file, JSON.stringify(disk));
     const result = readBusinessSettings(root);
     expect(result.revision).toBe(before.revision);
     expect(result.catalog.skills).toEqual([{ id: 'document-reader', name: '文档 阅读', description: '根据提供的资料 给出引用。' }]);
-    expect(result.catalog.extensions).toEqual([{ id: 'document-tools', enabled: false, name: '文档工具', description: '查找并校验文档。' }]);
-    expect(loadConfig(root).skills).toEqual(runtime.skills); expect(loadConfig(root).extensions).toEqual(runtime.extensions);
+    expect(result.catalog.mcpServers).toEqual([{ id: 'document-tools', enabled: false, name: '文档工具', description: '查找并校验文档。' }]);
+    expect(loadConfig(root).skills).toEqual(runtime.skills); expect(loadConfig(root).mcpServers).toEqual(runtime.mcpServers);
     const saved = saveBusinessSettings(root, stateDir, { settings: fixture(), revision: result.revision });
     const after = JSON.parse(readFileSync(file, 'utf8'));
-    expect(after.skills).toEqual(disk.skills); expect(after.extensions).toEqual(disk.extensions); expect(after.admin).toEqual(disk.admin);
+    expect(after.skills).toEqual(disk.skills); expect(after.mcpServers).toEqual(disk.mcpServers); expect(after.admin).toEqual(disk.admin);
     expect(saved.catalog).toEqual(result.catalog);
     for (const privateValue of ['fake-id', 'private-path', 'private-label', 'private-option', 'private-module', '不可注册能力']) expect(JSON.stringify(result)).not.toContain(privateValue);
   });
   it('ignores malformed admin labels and bounds valid display strings', () => {
     const { root } = setup(), file = join(root, 'config.local.json'), disk = JSON.parse(readFileSync(file, 'utf8'));
     disk.skills[0].description = 'Runtime description';
-    disk.extensions = [{ id: 'document-tools', module: 'fixture-module' }];
+    disk.mcpServers = [{ id: 'document-tools', command: 'fixture-command' }];
     const expectedSkills = [{ id: 'document-reader', description: 'Runtime description' }];
-    for (const capabilityLabels of [null, [], 'invalid', { skills: [], extensions: true },
-      { skills: { 'document-reader': 'invalid' }, extensions: { 'document-tools': [] } },
-      { skills: { 'document-reader': { name: {}, description: [] } }, extensions: { 'document-tools': { name: '  ', description: '\n' } } },
+    for (const capabilityLabels of [null, [], 'invalid', { skills: [], mcpServers: true },
+      { skills: { 'document-reader': 'invalid' }, mcpServers: { 'document-tools': [] } },
+      { skills: { 'document-reader': { name: {}, description: [] } }, mcpServers: { 'document-tools': { name: '  ', description: '\n' } } },
     ]) {
       disk.admin = { capabilityLabels }; writeFileSync(file, JSON.stringify(disk));
       expect(readBusinessSettings(root).catalog.skills).toEqual(expectedSkills);
-      expect(readBusinessSettings(root).catalog.extensions).toEqual([{ id: 'document-tools', enabled: true }]);
+      expect(readBusinessSettings(root).catalog.mcpServers).toEqual([{ id: 'document-tools', enabled: true }]);
     }
     disk.admin = { capabilityLabels: { skills: { 'document-reader': { name: '名'.repeat(121), description: '述'.repeat(2_001) } } } };
     writeFileSync(file, JSON.stringify(disk));
@@ -242,9 +242,9 @@ describe('business profiles', () => {
   });
   it('rejects unregistered or disabled capabilities before saving or previewing', () => {
     const { root, stateDir } = setup(), current = readBusinessSettings(root), settings = fixture();
-    settings.profiles.documents.extensionIds = ['missing'];
-    expect(() => saveBusinessSettings(root, stateDir, { settings, revision: current.revision })).toThrow('扩展未注册');
-    settings.profiles.documents.extensionIds = []; settings.profiles.documents.skillIds = ['missing'];
+    settings.profiles.documents.mcpIds = ['missing'];
+    expect(() => saveBusinessSettings(root, stateDir, { settings, revision: current.revision })).toThrow('MCP 未注册');
+    settings.profiles.documents.mcpIds = []; settings.profiles.documents.skillIds = ['missing'];
     expect(() => previewBusinessSettings(root, { settings })).toThrow('未注册的 Skill');
     expect(readBusinessSettings(root).revision).toBe(current.revision);
   });
@@ -294,4 +294,14 @@ describe('business profiles', () => {
     expect((await fetch(url + '/api/business-config', { headers: { Origin: 'https://foreign.invalid' } })).status).toBe(403);
     expect((await fetch(url + '/api/business-config', { method: 'POST', body: '{}' })).status).toBe(415);
   });
+});
+
+it('keeps legacy business history visible but requires explicit migration before rollback',()=>{
+  const {root,stateDir}=setup(),settings:any=structuredClone(DEFAULT_BUSINESS_SETTINGS);
+  settings.profiles.default.extensionIds=['legacy'];delete settings.profiles.default.mcpIds;
+  const revision=businessRevision(settings),directory=join(stateDir,'business-config-history');mkdirSync(directory,{recursive:true});
+  writeFileSync(join(directory,revision+'.json'),JSON.stringify({revision,savedAt:1,settings}));
+  expect(businessHistory(stateDir)).toMatchObject([{revision,requiresMigration:true,profiles:['通用助手']}]);
+  expect(()=>rollbackBusinessSettings(root,stateDir,{targetRevision:revision,revision:readBusinessSettings(root).revision})).toThrow('离线迁移');
+  expect(JSON.parse(readFileSync(join(directory,revision+'.json'),'utf8')).settings).toEqual(settings);
 });

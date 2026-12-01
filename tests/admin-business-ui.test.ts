@@ -8,7 +8,7 @@ import { readBusinessSettings } from '../src/admin/business-config.js';
 
 const script = readFileSync(new URL('../src/admin/app.js', import.meta.url), 'utf8').replace(/initialize\(\); setInterval\([\s\S]*$/, '');
 const html = readFileSync(new URL('../src/admin/index.html', import.meta.url), 'utf8');
-function profile(name: string) { return { name, commonInstructions: '', routerInstructions: '', workerInstructions: '', skillIds: [], extensionIds: [] }; }
+function profile(name: string) { return { name, commonInstructions: '', routerInstructions: '', workerInstructions: '', skillIds: [], mcpIds: [] }; }
 type ApiResult = { ok: boolean; value: any };
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -22,7 +22,7 @@ function setup(respond?: (path: string, body: any) => ApiResult | undefined | Pr
   let persistedSettings = structuredClone(settings);
   const catalog = {
     skills: [{ id: 'reader', name: '资料读取', description: '读取任务资料。' }, { id: 'writer', name: '文档写作', description: '生成文档。' }],
-    extensions: [{ id: 'document-tools', enabled: true }],
+    mcpServers: [{ id: 'document-tools', enabled: true }],
     memoryFields: [{ id: 'preferred_language', label: '语言偏好', description: '通用成员偏好。', core: true }, { id: 'document_format', label: '文档格式', description: '记录领域偏好。', core: false }],
   };
   // Install browser semantics on prototypes so controls created by every rerender also work.
@@ -136,19 +136,18 @@ describe('business settings UI', () => {
     expect(app.input('business-persona').value).toBe('😀'.repeat(8001));
   });
 
-  it('keeps the model page focused on models and counts only configured extra plugins', () => {
+  it('shows configured MCP count and execution backend without a plugin module entry', () => {
     const app = setup();
-    app.run(`document.getElementById('content').innerHTML = configPage({plugins:[]}, {});`);
-    const pluginCard = app.document.querySelector('.plugins-card')!;
-    expect(pluginCard.querySelector('.count-chip')!.textContent).toBe('0');
-    expect(pluginCard.textContent).toContain('尚未配置额外插件');
-    expect(pluginCard.querySelectorAll('.plugin-item')).toHaveLength(0);
+    app.run(`document.getElementById('content').innerHTML = configPage({mcpServers:[]}, {});`);
+    const card = app.document.querySelector('.mcp-card')!;
+    expect(card.querySelector('.count-chip')!.textContent).toBe('0 MCP');
+    expect(card.textContent).toContain('通用终端未启用');
+    expect(app.document.querySelector('.plugins-card')).toBeNull();
     expect([...app.document.querySelectorAll('#content h2')].some(node => node.textContent!.includes('人格'))).toBe(false);
-    expect(app.document.querySelector('[data-view="config"]')!.textContent).toContain('模型 · 插件');
-    app.run(`document.getElementById('content').innerHTML = configPage({plugins:[{module:'./support-tools.js',scope:'both',enabled:false}]}, {});`);
-    expect(app.document.querySelector('.plugins-card .count-chip')!.textContent).toBe('1');
-    expect(app.document.querySelector('.plugins-card .plugin-item')!.textContent).toContain('support-tools.js');
-    expect(app.document.querySelector('.plugins-card .plugin-item')!.textContent).toContain('已停用');
+    app.run(`document.getElementById('content').innerHTML = configPage({mcpServers:[{id:'documents',enabled:false}],execution:{enabled:true,backend:'macos-sandbox',network:'none'}}, {});`);
+    expect(app.document.querySelector('.mcp-card .count-chip')!.textContent).toBe('1 MCP');
+    expect(app.document.querySelector('.mcp-card')!.textContent).toContain('macos-sandbox');
+    expect(app.document.querySelector('.mcp-card')!.textContent).toContain('none');
   });
 
   it.each([false, true])('renders the real clean deployment catalogue with example config=%s', withExample => {
@@ -163,7 +162,7 @@ describe('business settings UI', () => {
       expect(app.input('business-persona').value).toBe('');
       expect(app.document.querySelector('#business-pane-memory')!.textContent).toContain('留空时不加载额外人格');
       expect(app.document.querySelectorAll('.business-core-fields span').length).toBeGreaterThan(0);
-      for (const field of ['business-common', 'business-router', 'business-worker', 'business-skills', 'business-extensions', 'business-memory']) {
+      for (const field of ['business-common', 'business-router', 'business-worker', 'business-skills', 'business-mcpServers', 'business-memory']) {
         expect(app.input(field).value, field).toBe('');
       }
     } finally { rmSync(root, { recursive: true, force: true }); }
@@ -177,7 +176,7 @@ describe('business settings UI', () => {
     expect(app.input('business-create-dialog')?.open ?? false).toBe(false);
     expect(app.run('businessState.selected')).toBe('support');
     expect(app.input('business-name').value).toBe('客户支持');
-    expect(app.run('businessState.settings.profiles.support')).toMatchObject({ commonInstructions: '', routerInstructions: '', workerInstructions: '', skillIds: [], extensionIds: [] });
+    expect(app.run('businessState.settings.profiles.support')).toMatchObject({ commonInstructions: '', routerInstructions: '', workerInstructions: '', skillIds: [], mcpIds: [] });
     expect(app.run('businessState.dirty')).toBe(true);
     expect(app.document.querySelector('[data-business-config]')!.textContent).toContain('未保存');
     expect(app.calls).toHaveLength(0);
@@ -199,7 +198,7 @@ describe('business settings UI', () => {
   it('copies the latest source draft and keeps subsequent profile edits independent', () => {
     const app = setup();
     app.edit('business-common', '共享领域背景'); app.edit('business-worker', '先核对来源');
-    app.input('business-skills').value = 'reader'; app.input('business-extensions').value = 'document-tools';
+    app.input('business-skills').value = 'reader'; app.input('business-mcpServers').value = 'document-tools';
     app.click('[data-business-add]');
     app.edit('business-new-name', '客服副本'); app.edit('business-new-id', 'support-copy'); app.change('business-copy-source', 'default');
     app.submit('[data-business-create]');
@@ -217,7 +216,7 @@ describe('business settings UI', () => {
   it('preserves every role, capability and scope draft through actual profile changes', () => {
     const app = setup();
     const fields = { 'business-name': '资料助手', 'business-common': '共享背景', 'business-router': '路由规则', 'business-worker': '处理要求',
-      'business-skills': 'reader\nwriter', 'business-extensions': 'document-tools', 'business-persona': '# 风格\n语气简洁自然。', 'business-memory': 'document_format', 'business-rooms': 'qq:1:2 = documents' };
+      'business-skills': 'reader\nwriter', 'business-mcpServers': 'document-tools', 'business-persona': '# 风格\n语气简洁自然。', 'business-memory': 'document_format', 'business-rooms': 'qq:1:2 = documents' };
     for (const [id, value] of Object.entries(fields)) app.edit(id, value);
     app.change('business-default', 'documents');
     app.change('business-selected', 'documents'); expect(app.input('business-router').value).toBe('');
@@ -316,7 +315,7 @@ describe('business settings UI', () => {
 
   it('serializes capability checkbox changes and retains unselected items across profile switches', async () => {
     const app = setup();
-    for (const [kind, id, field] of [['skills', 'reader', 'business-skills'], ['extensions', 'document-tools', 'business-extensions'], ['memory', 'document_format', 'business-memory']]) {
+    for (const [kind, id, field] of [['skills', 'reader', 'business-skills'], ['mcpServers', 'document-tools', 'business-mcpServers'], ['memory', 'document_format', 'business-memory']]) {
       const checkbox = app.document.querySelector(`[data-business-capability="${kind}"][value="${id}"]`) as any;
       expect(checkbox, kind).not.toBeNull(); checkbox.checked = true; checkbox.dispatchEvent(new app.Event('change', { bubbles: true }));
       expect(app.input(field).value).toBe(id);
@@ -326,7 +325,7 @@ describe('business settings UI', () => {
     expect(reader.checked).toBe(true); reader.checked = false; reader.dispatchEvent(new app.Event('change', { bubbles: true }));
     expect(app.input('business-skills').value).toBe('');
     await app.save();
-    expect(app.calls.at(-1)!.body.settings.profiles.default).toMatchObject({ skillIds: [], extensionIds: ['document-tools'], memoryFields: ['document_format'] });
+    expect(app.calls.at(-1)!.body.settings.profiles.default).toMatchObject({ skillIds: [], mcpIds: ['document-tools'], memoryFields: ['document_format'] });
   });
 
   it('saves all profiles, room bindings and capability references through the form event', async () => {

@@ -1,12 +1,20 @@
 import { createHash } from 'node:crypto';
+import { validateExecutionConfig, type ExecutionConfig } from './tools/execution.js';
 
+export interface ToolPermissions { web?:boolean;browser?:boolean;memory?:boolean }
+export function validateToolPermissions(value:unknown):void {
+  if(value===undefined)return;
+  if(!value||typeof value!=='object'||Array.isArray(value)||Object.entries(value).some(([key,item])=>!['web','browser','memory'].includes(key)||typeof item!=='boolean'))throw new Error('Invalid tool permissions');
+}
 export interface BusinessProfile {
   name: string;
   commonInstructions: string;
   routerInstructions: string;
   workerInstructions: string;
   skillIds: string[];
-  extensionIds: string[];
+  mcpIds: string[];
+  execution?:Omit<ExecutionConfig,'env'>;
+  permissions?:ToolPermissions;
   personaText?: string;
   /** Legacy configuration; the admin editor migrates it to personaText on save. */
   personaFile?: string;
@@ -21,7 +29,7 @@ export type ResolvedBusinessProfile = BusinessProfile & { id: string };
 export const MAX_BUSINESS_PERSONA_CHARACTERS = 8000;
 export const DEFAULT_BUSINESS_SETTINGS: BusinessSettings = {
   defaultProfile: 'default', roomProfiles: {},
-  profiles: { default: { name: '通用助手', commonInstructions: '', routerInstructions: '', workerInstructions: '', skillIds: [], extensionIds: [] } },
+  profiles: { default: { name: '通用助手', commonInstructions: '', routerInstructions: '', workerInstructions: '', skillIds: [], mcpIds: [] } },
 };
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 function record(value: unknown): value is Record<string, unknown> {
@@ -38,10 +46,12 @@ export function validateBusinessSettings(value: unknown): asserts value is Busin
   if (!record(value.profiles) || Object.keys(value.profiles).length < 1 || Object.keys(value.profiles).length > 32) throw new Error('Configure 1–32 business profiles');
   for (const [id, item] of Object.entries(value.profiles)) {
     if (!ID.test(id) || ['__proto__', 'prototype', 'constructor'].includes(id) || !record(item)) throw new Error('Invalid business profile ID');
-    if (Object.keys(item).some(key => !['name', 'commonInstructions', 'routerInstructions', 'workerInstructions', 'skillIds', 'extensionIds', 'personaText', 'personaFile', 'memoryFields'].includes(key))) throw new Error('Unsupported business profile field');
+    if (Object.keys(item).some(key => !['name', 'commonInstructions', 'routerInstructions', 'workerInstructions', 'skillIds', 'mcpIds', 'personaText', 'personaFile', 'memoryFields', 'execution', 'permissions'].includes(key))) throw new Error('Unsupported business profile field');
+    validateToolPermissions(item.permissions);
+    if(item.execution!==undefined){if(!record(item.execution)||Object.hasOwn(item.execution,'env'))throw new Error('Profile execution cannot contain environment credentials');validateExecutionConfig(item.execution as unknown as ExecutionConfig);}
     if (!text(item.name, 120) || !item.name.trim()) throw new Error('Business profile requires a name');
     for (const key of ['commonInstructions', 'routerInstructions', 'workerInstructions']) if (!text(item[key], 16000)) throw new Error('Invalid business instructions: ' + key);
-    if (!ids(item.skillIds) || !ids(item.extensionIds) || (item.memoryFields !== undefined && !ids(item.memoryFields))) throw new Error('Invalid business capability references');
+    if (!ids(item.skillIds) || !ids(item.mcpIds) || (item.memoryFields !== undefined && !ids(item.memoryFields))) throw new Error('Invalid business capability references');
     if (item.personaFile !== undefined && (!text(item.personaFile, 2000) || !item.personaFile.trim() || /[\r\n]/.test(item.personaFile))) throw new Error('Invalid business persona file');
     if (item.personaText !== undefined && (!text(item.personaText, MAX_BUSINESS_PERSONA_CHARACTERS * 2) || [...item.personaText].length > MAX_BUSINESS_PERSONA_CHARACTERS)) throw new Error('Business persona text must contain at most ' + MAX_BUSINESS_PERSONA_CHARACTERS + ' characters and no control characters');
   }
@@ -53,10 +63,11 @@ export function validateBusinessSettings(value: unknown): asserts value is Busin
   }
   if (Buffer.byteLength(JSON.stringify(value)) > 256000) throw new Error('Business configuration exceeds 256 KB');
 }
-export function resolveBusinessProfile(config: { business?: BusinessSettings }, roomId: string): ResolvedBusinessProfile {
+export function resolveBusinessProfile(config: { business?: BusinessSettings }, roomId: string, systemProfileId?:string): ResolvedBusinessProfile {
   const settings = config.business ?? DEFAULT_BUSINESS_SETTINGS;
   validateBusinessSettings(settings);
-  const id = Object.hasOwn(settings.roomProfiles, roomId) ? settings.roomProfiles[roomId] : settings.defaultProfile;
+  if(systemProfileId!==undefined&&!Object.hasOwn(settings.profiles,systemProfileId))throw new Error('System business profile is unavailable');
+  const id = systemProfileId ?? (Object.hasOwn(settings.roomProfiles, roomId) ? settings.roomProfiles[roomId] : settings.defaultProfile);
   return { ...structuredClone(settings.profiles[id]), id };
 }
 export function businessPrompt(profile: BusinessProfile, role: 'router' | 'worker'): string {

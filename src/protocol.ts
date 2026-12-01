@@ -46,6 +46,7 @@ const modelReportSchema = z.object({
 });
 /** Internal reports retain host-resolved files; model JSON never supplies them. */
 export const reportSchema = modelReportSchema.extend({
+  hostResultTexts:z.array(z.object({reference:z.string(),text:z.string().max(12000),sha256:z.string().regex(/^[a-f0-9]{64}$/),resultId:z.string(),pointer:z.string(),threadId:z.string(),runId:z.string(),revision:z.number().int().positive()})).max(20).optional(),
   hostLinks:z.array(z.object({reference:z.string(),url:z.string(),sha256:z.string(),threadId:z.string(),runId:z.string(),revision:z.number().int().positive()})).max(20).optional(),
   hostMemberMemory:z.array(z.object({memberId:z.string().min(1),revision:z.number().int().nonnegative(),
     fields:z.partialRecord(memberMemoryKeySchema,z.discriminatedUnion('state',[

@@ -22,7 +22,6 @@
     "助手",
     "机器人"
   ],
-  "plugins": [],
   "scheduledTasks": {
     "enabled": false,
     "defaultTimezone": "Asia/Shanghai",
@@ -83,18 +82,18 @@
         "routerInstructions": "",
         "workerInstructions": "",
         "skillIds": [],
-        "extensionIds": [],
-        "memoryFields": []
+        "memoryFields": [],
+        "mcpIds": []
       }
     }
   },
   "skills": [],
-  "extensions": [],
   "routerTurnTimeoutMs": 120000,
   "routerQueueTimeoutMs": 180000,
   "attachments": {
     "retentionDays": 7,
     "maxStorageBytes": 10737418240,
     "minFreeDiskBytes": 536870912
-  }
+  },
+  "mcpServers": []
 }

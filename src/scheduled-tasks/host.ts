@@ -213,10 +213,11 @@ export class ScheduledTaskHost {
     if(isPrivateRoom(schedule.roomId)){if(!this.privateAccess.allows(schedule.roomId))return 'private_access_denied';}
     else if(!current.qq.allowedGroupIds.some(id=>schedule.roomId===`qq:${current.qq.selfId}:${id}`))return 'room_not_allowed';
     if(schedule.executionKind==='reminder')return;
-    const profile=resolveBusinessProfile(current,schedule.roomId);
+    if(schedule.authority==='system'&&schedule.businessProfileId&&!Object.hasOwn(current.business?.profiles??{},schedule.businessProfileId))return 'business_profile_unavailable';
+    const profile=resolveBusinessProfile(current,schedule.roomId,schedule.authority==='system'?schedule.businessProfileId:undefined);
     if(schedule.businessProfileId&&profile.id!==schedule.businessProfileId)return 'business_profile_changed';
-    const available=new Set([...profile.skillIds.filter(id=>current.skills.some(skill=>skill.id===id)),
-      ...profile.extensionIds.filter(id=>current.extensions.some(extension=>extension.id===id&&extension.enabled!==false))]);
+    const available=new Set([...profile.skillIds.filter(id=>current.skills.some(skill=>skill.id===id)).map(id=>'skill:'+id),
+      ...profile.mcpIds.filter(id=>current.mcpServers.some(server=>server.id===id&&server.enabled!==false)).map(id=>'mcp:'+id)]);
     if(schedule.requiredCapabilityIds?.some(id=>!available.has(id)))return 'capability_unavailable';
     if(current.worker.model==='YOUR_MODEL_ID'||!current.workerApiKey)return 'worker_not_configured';
   }
@@ -229,7 +230,7 @@ export class ScheduledTaskHost {
       const current=reloadAgentConfig(this.config).config;
       reason=this.unavailable(run.snapshot,current);
       if(!reason){
-        revision=scheduledExecutionConfigRevision(current,thread.roomId);
+        revision=scheduledExecutionConfigRevision(current,thread.roomId,run.snapshot.authority==='system'?run.snapshot.businessProfileId:undefined);
         if(thread.scheduledTask.executionConfigRevision&&thread.scheduledTask.executionConfigRevision!==revision)reason='execution_config_changed';
       }
     }catch{reason='configuration_unavailable';}
@@ -243,7 +244,7 @@ export class ScheduledTaskHost {
     if(!thread.scheduledTask)return;
     const run=this.service.getRun(thread.scheduledTask.scheduleRunId);if(!run)throw new Error('Scheduled run missing');
     const schedule=run.snapshot;
-    return {kind:'scheduled',scheduleId:schedule.id,scheduleRunId:run.id,authority:schedule.authority,ownerId:schedule.ownerId,roomId:schedule.roomId,
+    return {kind:'scheduled',businessProfileId:schedule.businessProfileId,scheduleId:schedule.id,scheduleRunId:run.id,authority:schedule.authority,ownerId:schedule.ownerId,roomId:schedule.roomId,
       attachmentRefs:schedule.attachmentRefs,title:schedule.title,instructions:schedule.content,scheduledAt:run.scheduledAt,sourceRefs:schedule.sourceMessageIds,...this.recipients(thread)};
   }
   localResult(thread:StoredThread){return !!thread.scheduledTask&&this.service.getRun(thread.scheduledTask.scheduleRunId)?.snapshot.deliveryMode==='local';}

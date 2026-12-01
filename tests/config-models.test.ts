@@ -68,14 +68,14 @@ it('reloads only model credentials provider and persona settings while retaining
   const initial=loadConfig(root,{stateDir:join(root,'fixed-state'),workerTimeoutMs:90000});const previous=agentSettingsRevision(root);
   const business=structuredClone(DEFAULT_BUSINESS_SETTINGS);business.profiles.default.personaFile='personas/new.md';
   disk(root,{router:{provider:'boe-router',model:'changed-router',baseUrl:'https://new.invalid/v1'},worker:{provider:'boe-worker',model:'changed-worker'},
-    business,stateDir:'ignore-new-state',workerTimeoutMs:1,routerContextChars:1,concurrency:0,plugins:[{module:'never-import'}]});
+    business,stateDir:'ignore-new-state',workerTimeoutMs:1,routerContextChars:1,concurrency:0,execution:{enabled:false,backend:'macos-sandbox',network:'none'}});
   writeFileSync(join(root,'.env'),'ROUTER_API_KEY=changed-router-key\nWORKER_API_KEY=changed-worker-key\n');
   const {config,revision}=reloadAgentConfig(initial);
   expect(revision).not.toBe(previous);expect(config.router.model).toBe('changed-router');expect(config.workerApiKey).toBe('changed-worker-key');
   expect(config.business?.profiles.default.personaFile).toBe('personas/new.md');
   expect(config.stateDir).toBe(initial.stateDir);expect(config.workerTimeoutMs).toBe(90000);expect(config.concurrency).toBe(initial.concurrency);
   expect(config.routerContextChars).toBe(48_000);
-  expect(config.skills).toEqual(initial.skills);expect(config.plugins).toEqual(initial.plugins);
+  expect(config.skills).toEqual(initial.skills);expect(config.execution?.enabled).toBe(false);
   expect(readFileSync(join(root,'.env'),'utf8')).toContain('changed-router-key');
 });
 

@@ -34,3 +34,30 @@ it('rejects unexpected search output even when a command exits successfully', as
 it('reports an unconfigured executable without spawning a process', async () => {
   expect(await probeExecutable(undefined)).toEqual({ available: false, error: 'NOT_CONFIGURED' });
 });
+
+it('performs MCP discovery without calling tools and closes the process', async () => {
+  const { probeMcpServer }=await import('../src/diagnostics.js');
+  const dir=await fixture(),script=join(dir,'server.mjs');
+  await writeFile(script,`import readline from 'node:readline';for await(const l of readline.createInterface({input:process.stdin})){
+    const r=JSON.parse(l);if(r.id===undefined)continue;
+    if(r.method==='tools/call')process.exit(9);
+    const result=r.method==='initialize'?{protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'probe',version:'1'}}:{tools:[{name:'write',inputSchema:{type:'object'}}]};
+    process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:r.id,result})+'\\n');}`);
+  expect(await probeMcpServer({id:'fixture',command:process.execPath,args:[script]})).toEqual({available:true,tools:1});
+  expect(await probeMcpServer({id:'fixture',command:'/missing-command'})).toEqual({available:false,error:'MCP_DISCOVERY_FAILED'});
+});
+
+it('uses the declared executable environment and PATH rather than the SSH shell PATH',async()=>{
+ const directory=await fixture('test "$PROBE_FLAG" = configured || exit 9\nprintf "configured-version\\n"\n');
+ expect(await probeExecutable('rg','/missing-path',{PATH:directory,PROBE_FLAG:'configured'})).toMatchObject({available:true,version:'configured-version'});
+});
+
+it('uses a trusted diagnostic context to discover restricted MCP schemas without invoking them',async()=>{
+ const {probeMcpServer}=await import('../src/diagnostics.js');const directory=await fixture(),script=join(directory,'restricted.mjs');
+ await writeFile(script,`if(process.env.AUTHORITY!=='system'||process.env.TASK!=='doctor')process.exit(3);
+ import readline from 'node:readline';for await(const l of readline.createInterface({input:process.stdin})){
+ const r=JSON.parse(l);if(r.id===undefined)continue;if(r.method==='tools/call')process.exit(9);
+ const result=r.method==='initialize'?{protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'restricted',version:'1'}}:{tools:[]};
+ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:r.id,result})+'\\n');}`);
+ expect(await probeMcpServer({id:'restricted',command:process.execPath,args:[script],env:{AUTHORITY:'{executionAuthority}',TASK:'{scheduleId}'}})).toEqual({available:true,tools:0});
+});
