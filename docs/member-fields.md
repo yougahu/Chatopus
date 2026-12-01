@@ -27,7 +27,7 @@
         "routerInstructions": "",
         "workerInstructions": "",
         "skillIds": [],
-        "extensionIds": [],
+        "mcpIds": [],
         "memoryFields": ["documentPreference"]
       }
     }

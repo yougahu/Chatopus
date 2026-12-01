@@ -10,9 +10,9 @@ npm run check:release
 npm run smoke:defaults
 ```
 
-`check:release` 执行类型检查、TypeScript 与 Python 离线测试、依赖声明和公开文件检查。测试使用临时目录、合成消息、本地模拟服务端与扩展替身，不需要真实模型凭据、QQ 账号或用户目录中的业务资源。CI 配置 Linux x64（Node 22.16 / 24 / 26）、Linux arm64（Node 24）和 macOS arm64（Node 24），并核对 Node 与 Python 的实际系统、架构；工作流配置本身不代表远端已通过。
+`check:release` 执行类型检查、TypeScript 与 Python 离线测试、依赖声明和公开文件检查。测试使用临时目录、合成消息、本地模拟服务端与标准 MCP 替身，不需要真实模型凭据、QQ 账号或用户目录中的业务资源。CI 配置 Linux x64（Node 22.16 / 24 / 26）、Linux arm64（Node 24）和 macOS arm64（Node 24），并核对 Node 与 Python 的实际系统、架构；工作流配置本身不代表远端已通过。
 
-`smoke:defaults` 在独立临时部署中启动 CLI doctor 和后台，检查空能力配置、仓库外运行目录及本地访问控制，结束后清理。默认后台应显示一个通用业务、空 skill/扩展、自定义字段为空且未设置人格。
+`smoke:defaults` 在独立临时部署中启动 CLI doctor 和后台，检查空能力配置、仓库外运行目录及本地访问控制，结束后清理。默认后台应显示一个通用业务、空 skill/MCP、自定义字段为空且未设置人格。
 
 OpenViking 安装器、来源保护和启动配置的离线检查已包含在 `check:release` 中，也可单独执行，不安装或启动后端：
 

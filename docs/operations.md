@@ -40,9 +40,9 @@ chatopus inspect
 chatopus ask "输出一条部署验证结果"
 ```
 
-`doctor` 检查被业务引用的 Skill、扩展和浏览器命令，并显示模型密钥是否已配置；它不会调用模型或 OpenViking。`inspect` 只读当前状态库中的话题和 Outbox。`ask` 使用独立的 `stateDir/ask/` 子目录验证模型链路，只输出到终端，不发送 QQ 消息，并会产生模型用量。
+`doctor` 检查被业务引用的 Skill、MCP和浏览器命令，并显示模型密钥是否已配置；它不会调用模型或 OpenViking。`inspect` 只读当前状态库中的话题和 Outbox。`ask` 使用独立的 `stateDir/ask/` 子目录验证模型链路，只输出到终端，不发送 QQ 消息，并会产生模型用量。
 
-模型、业务提示词、人格正文、能力选择和 provider profile 对后续新调用生效；已经开始的 Worker 保留启动时的配置快照。唤起关键字、QQ、并发、时限、步骤、持续 Router、存储、插件、浏览器、Python 解释器以及 OpenViking 连接参数需要重启相应进程。详细范围见[配置参考](configuration.md#何时生效)。
+模型、业务提示词、人格正文、能力选择和 provider profile 对后续新调用生效；已经开始的 Worker 保留启动时的配置快照。唤起关键字、QQ、并发、时限、步骤、持续 Router、存储、浏览器、Python 解释器以及 OpenViking 连接参数需要重启相应进程。详细范围见[配置参考](configuration.md#何时生效)。
 
 ## 定时任务
 
@@ -104,7 +104,7 @@ npx tsx scripts/migrate-router-context.ts /absolute/state/directory
 
 ## 图片与网页能力
 
-图片缓存和任务产物属于私有状态。QQ 桥接本地图片目录只能配置为明确的受信根目录，不能把整个用户目录作为来源。网页工具只访问公开 HTTPS 地址，并会校验 DNS 和重定向；遇到验证页或 JavaScript 外壳时，应使用配置好的浏览器能力或其他来源，并在答复中说明未取得的内容。外部 Skill、扩展、插件和 MCP 是受信本地代码，升级前审核其来源、依赖和网络权限。
+图片缓存和任务产物属于私有状态。QQ 桥接本地图片目录只能配置为明确的受信根目录，不能把整个用户目录作为来源。网页工具只访问公开 HTTPS 地址，并会校验 DNS 和重定向；遇到验证页或 JavaScript 外壳时，应使用配置好的浏览器能力或其他来源，并在答复中说明未取得的内容。外部 Skill 和 MCP 是受信本地代码，升级前审核其来源、依赖和网络权限。
 
 ## 排障顺序
 

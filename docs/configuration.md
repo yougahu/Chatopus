@@ -10,12 +10,11 @@
 | --- | --- |
 | `stateDir` | `~/.local/share/chatopus/runtime` |
 | `skills[].path` | `~/.local/share/chatopus/skills/document-reader` |
-| `extensions[].module` | `~/.local/share/chatopus/tools/document-tools.mjs` |
-| `plugins[].module` | `~/.local/share/chatopus/tools/prompt-plugin.mjs` |
+| `mcpServers[].command` | `/opt/document-tools/bin/server` |
 
-这些字段均支持绝对路径和 `~/`（运行服务的操作系统账号的主目录），也保留相对路径。相对路径以读取 `config.local.json` 的工作目录为基准。扩展与插件还支持 `file:` URL 和从配置目录解析的已安装 npm 包，不支持远端模块 URL。外部模块的依赖应安装在该模块所在目录或其父目录；使用包名注册时，包必须可从配置目录解析。扩展 `options` 中的路径由扩展自行定义，宿主不会改写。
+`stateDir` 和 `skills[].path` 支持绝对路径、`~/` 及相对部署目录的路径。MCP command 使用可执行文件路径或 PATH 命令，脚本参数使用绝对路径；参数/环境值可用受限任务上下文占位符。MCP 的依赖由服务自己管理，不动态 import 业务模块。
 
-更改 `stateDir` 前停止机器人和后台，备份并复制完整状态目录，再修改配置并重启；只修改路径会创建另一份空状态，不会自动搬迁已有数据。skill、扩展和插件文件由部署者放入所配置位置，宿主不会自动安装或移动它们。配置文件和密钥也可放在独立部署目录，从该目录调用源码中的 CLI，详见 [运行维护](operations.md)。
+更改 `stateDir` 前停止机器人和后台，备份并复制完整状态目录，再修改配置并重启；只修改路径会创建另一份空状态，不会自动搬迁已有数据。skill 和 MCP 文件由部署者放入所配置位置，宿主不会自动安装或移动它们。配置文件和密钥也可放在独立部署目录，从该目录调用源码中的 CLI，详见 [运行维护](operations.md)。
 
 `.env` 中显式设置的值覆盖进程同名环境变量，空值也会覆盖。角色凭据依次选择角色的 `apiKeyEnv`、对应 `providers` 条目的 `apiKeyEnv`，最后才是 `ROUTER_API_KEY` / `WORKER_API_KEY`。只有明确使用兼容提供方名 `boe-openai` 时，默认凭据名才是 `OPENAI_API_KEY`；其他提供方不会隐式借用它。
 
@@ -114,9 +113,9 @@ Coordinator 为同一任务版本维护固定的 Worker 截止时间，默认从
 
 ## 业务、能力与记忆
 
-`business` 选择默认业务、按会话绑定及提示词；`skills` / `extensions` 注册能力，业务中的 `skillIds` / `extensionIds` 决定启用范围。`plugins` 是按角色装载的 Cordis 插件，`browser` 是 Worker 的浏览器 MCP 配置，二者不等同于可按业务选择的扩展。`python` 默认 `python3`，供 CSV 等工具使用。浏览器默认采用 `networkIsolation: "managed"`，要求固定版本的 Playwright MCP 并通过宿主公网代理访问；自定义 MCP 需由部署者隔离网络并显式选择 `external`。具体配置见 [浏览器接入](skills.md)。
+`business` 选择默认业务、会话绑定及提示词；`skills` / `mcpServers` 注册能力，profile 的 `skillIds` / `mcpIds` 决定启用范围。`execution` 启用受约束的通用终端；`browser` 保留受管浏览器网络与截图处理。`python` 默认 `python3`，供 CSV 等工具使用。详见 [能力接入](skills.md)。旧 `extensions`、`extensionIds`、公开 `plugins` 字段需显式迁移，不能继续加载。
 
-`botCallNames` 代码回退为 `["机器人"]`，示例为 `["助手", "机器人"]`；空数组表示只通过 @ 唤起。最多 32 个，每个不超过 80 字符。技能、扩展、自定义字段与人格均无内置业务预选。人格正文保存在 `business.profiles.<id>.personaText`，支持 Markdown，最多 8,000 个 Unicode 字符，留空不加载额外人格。未设置正文时兼容读取旧 `personaFile`；后台载入旧正文后可直接编辑并保存迁移。
+`botCallNames` 代码回退为 `["机器人"]`，示例为 `["助手", "机器人"]`；空数组表示只通过 @ 唤起。最多 32 个，每个不超过 80 字符。技能、MCP、自定义字段与人格均无内置业务预选。人格正文保存在 `business.profiles.<id>.personaText`，支持 Markdown，最多 8,000 个 Unicode 字符，留空不加载额外人格。未设置正文时兼容读取旧 `personaFile`；后台载入旧正文后可直接编辑并保存迁移。
 
 | `memory` 字段 | 回退值 | 含义 |
 | --- | --- | --- |
@@ -140,10 +139,10 @@ Coordinator 为同一任务版本维护固定的 Worker 截止时间，默认从
 | 变更 | 生效方式 |
 | --- | --- |
 | 模型、端点、角色密钥、provider profile | 新调用热加载；在途 Worker 保留启动快照 |
-| 业务指引、能力选择、业务人格正文及旧文件引用、技能和扩展注册、成员字段定义 | 新调用加载新配置；后台编辑目录按当前配置读取 |
-| 兼容的旧人格文件内容、SKILL.md、扩展入口文件 | 后续调用读取；扩展传递依赖或安装依赖变更后应重启以清除模块缓存 |
+| 业务指引、能力选择、业务人格正文及旧文件引用、技能和 MCP 注册、成员字段定义 | 新调用加载新配置；后台编辑目录按当前配置读取 |
+| 兼容的旧人格文件内容、技能代码与 MCP 版本 | 后续调用使用新能力指纹；升级安装依赖后重启并验证实际运行时 |
 | `qq.privateChat` 的四个字段 | 运行服务每秒检查，事务清理成功后应用；后台保存不等于生效 |
-| 唤起称呼、其他 QQ 字段、并发/时限/步骤、持续 Router 开关、存储、plugins、browser、python | 重启机器人 |
+| 唤起称呼、其他 QQ 字段、并发/时限/步骤、持续 Router 开关、存储、browser、python | 重启机器人 |
 | `scheduledTasks` 部署开关、时区及额度／频率／并发／超时参数 | 重启机器人及后台；已登记计划保留各自时间规则及参数 |
 | 后台定时任务计划与群聊角色策略 | 写入状态库后生效；执行和运行中止由机器人服务处理 |
 | OpenViking 开关、地址、namespace、根凭据、摄取参数 | 重启机器人及后台；后台记忆查询也持有启动配置 |
@@ -156,14 +155,14 @@ Coordinator 为同一任务版本维护固定的 Worker 截止时间，默认从
 | 命令 | 行为 |
 | --- | --- |
 | `npm run admin -- --port 8092` | 独立本地后台，缺少模型凭据也能启动 |
-| `npm run doctor` | 检查所有业务配置引用的技能文件、扩展诊断及已配置浏览器命令；不调用模型验证凭据 |
+| `npm run doctor` | 检查所有业务配置引用的技能文件、MCP 发现、执行后端及已配置浏览器命令；不调用模型验证凭据 |
 | `npm run dev -- ask '问题'` | 在独立 `stateDir/ask/` 子目录运行 Router/Worker，终端输出，不发 QQ；会调用模型及启用能力 |
 | `npm run replay -- --fixture fixtures/group-replay.json --limit 10 --concurrency 3` | 使用真实 Router 的受控回放，不发 QQ；结果写入状态目录的 `verification/` |
 | `npm run dev -- inspect` | 查看当前状态库的任务和 Outbox 状态列表 |
 | `npm run dev -- serve` | 启动 QQ 消息服务，要求已启用 QQ；持有状态目录独占锁 |
 | `npm run dev -- help` | 查看 CLI 用法 |
 
-`doctor` 成功不证明模型 ID、API Key 或生产端点可用，也不完整验证兼容的旧人格文件及所有工具依赖。扩展诊断会导入可信模块；`ask` / `replay` 会使用当前业务与能力配置，不等于无副作用的离线测试。重复回放可能覆盖同名结果文件，需保留报告时先归档。离线检查与真实模型验证见 [验证方法](verification.md)。
+`doctor` 成功不证明模型 ID、API Key 或生产端点可用，也不完整验证兼容的旧人格文件及所有工具依赖。MCP 诊断会启动配置的服务并读取目录，不调用业务工具；`ask` / `replay` 会使用当前业务与能力配置，不等于无副作用的离线测试。重复回放可能覆盖同名结果文件，需保留报告时先归档。离线检查与真实模型验证见 [验证方法](verification.md)。
 
 ## QQ 私聊与附件
 
