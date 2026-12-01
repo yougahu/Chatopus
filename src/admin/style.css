@@ -159,7 +159,7 @@ tr:hover td{background:#fcfdfc}
 .role-mark{height:40px;width:40px;border-radius:11px;background:#e8f5ed;color:#317552;display:grid;place-items:center;font-size:18px}
 .role-mark.worker{background:#ecf0fa;color:#6681b3}
 .role-mark.memory-role{background:#f2ebfa;color:#8060a5}
-.memory-model-card,.plugins-card{grid-column:1/-1}
+.memory-model-card,.mcp-card{grid-column:1/-1}
 .memory-model-help{margin-top:16px}
 .memory-model-card .form-actions>div:first-child{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .model-action-buttons{display:flex;gap:10px;flex-shrink:0}

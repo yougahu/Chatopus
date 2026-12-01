@@ -11,6 +11,7 @@ import type { Config } from './config.js';
 import { taskHandoff } from './task-handoff.js';
 import { Store, type ResultRow, type OutboxRow, type QueueCursor } from './store.js';
 import { renderReplyLinks, assertLinkReferencesUnchanged } from './tools/reply-links.js';
+import { renderToolTexts, assertToolTextReferencesUnchanged } from './tools/tool-results.js';
 import { routeSchema, reportSchema, validateRouteActions, enforceReferenceThreads, ROUTER_REPLY_HISTORY_LIMIT } from './protocol.js';
 import { describeAddressing, type AddressingBotReply } from './router-context.js';
 import { mergeRouterContext } from './runtime/router-recall.js';
@@ -761,7 +762,7 @@ export class Coordinator {
         text=await this.runtime.refreshReplyPreferences({roomId:row.message.roomId,text,memberMemory:latest,previousMemberMemory:previous,
           ...(targetMember?{replyToMemberId:targetMember}:{}),...(row.preferenceSourceText?{sourceText:row.preferenceSourceText}:{})});
       }
-      if(!this.accessCurrent(lease))return false;assertLinkReferencesUnchanged(originalTemplate,text);
+      if(!this.accessCurrent(lease))return false;assertLinkReferencesUnchanged(originalTemplate,text);assertToolTextReferencesUnchanged(originalTemplate,text);
       phase='verify';
       // A preference changed while the model was rewriting: leave this exact outbox pending.
       const verified=changed?await this.runtime.sharedMemory.project(row.message.roomId,memberIds):latest;
@@ -769,7 +770,7 @@ export class Coordinator {
       if(this.preferenceRevisions(latest)!==this.preferenceRevisions(verified))throw new Error('Reply preferences changed during refresh');
       const current=this.store.outboxById(row.id,'pending') as PreferenceOutbox|undefined;
       if(!current||current.message.text!==row.message.text)return false;
-      current.message={...current.message,text};if(current.hostLinks?.length)current.hostLinkTemplate=text;current.hostMemberMemory=structuredClone(verified);current.preferenceFailures=0;current.preferenceReadFailures=0;this.store.saveOutbox(current);Object.assign(row,current);
+      current.message={...current.message,text};if(current.hostLinks?.length||current.hostResultTexts?.length)current.hostLinkTemplate=text;current.hostMemberMemory=structuredClone(verified);current.preferenceFailures=0;current.preferenceReadFailures=0;this.store.saveOutbox(current);Object.assign(row,current);
       // No await is allowed between the final revision verification and registration as sending.
       return freeze();
     }catch(error){
@@ -793,8 +794,17 @@ export class Coordinator {
     if(!this.deliveryCurrent(row))return false;
     try{
       const template=row.hostLinkTemplate??row.message.text;
-      const rendered=row.kind==='handoff'?template:renderReplyLinks(template,row.hostLinks,{threadId:row.threadId,revision:row.revision});
-      if(row.hostLinks?.length)row.hostLinkTemplate=template;
+      let binding:{threadId?:string;runId?:string;revision?:number}={threadId:row.threadId??row.associationThreadId,revision:row.revision};
+      if(row.kind!=='handoff'&&(row.hostLinks?.length||row.hostResultTexts?.length)){
+        const result=row.resultId?this.store.result(row.resultId):undefined;
+        if(!result||result.roomId!==row.message.roomId||result.threadId!==binding.threadId
+          ||result.report.threadId!==result.threadId||binding.revision!==undefined&&result.report.basedOnRevision!==binding.revision
+          ||JSON.stringify(row.hostLinks??[])!==JSON.stringify(result.report.hostLinks??[])
+          ||JSON.stringify(row.hostResultTexts??[])!==JSON.stringify(result.report.hostResultTexts??[]))throw new Error('Reply receipts do not match the persisted worker result');
+        binding={threadId:result.threadId,runId:result.report.runId,revision:result.report.basedOnRevision};
+      }
+      const rendered=row.kind==='handoff'?template:renderToolTexts(renderReplyLinks(template,row.hostLinks,binding),row.hostResultTexts,binding);
+      if(row.hostLinks?.length||row.hostResultTexts?.length)row.hostLinkTemplate=template;
       row.message={...row.message,text:rendered};
     }catch(error){row.status='failed';row.reason='REPLY_LINK_INVALID';this.store.saveOutbox(row);if(row.scheduleRunId)this.scheduledTasks.delivery(row.scheduleRunId,'failed');this.error('reply_link_invalid',{outboxId:row.id});return false;}
     row.status='sending';row.attempts++;row.deliveryAttemptId=randomUUID();this.store.saveOutbox(row);this.store.deliveryAttempt(row,'started');
@@ -993,9 +1003,10 @@ export class Coordinator {
             if(!this.scheduledTasks.service.completeLocalResult(scheduledTask.scheduleRunId,result.id))throw new Error('Local scheduled result does not match its completed run');
             return;
           }
-          const text=scheduledTask.authority==='system'&&result.report.status==='needs_input'?'本次任务需要补充信息，循环已暂停，请在后台查看并处理。':result.report.shortAnswer;
-          const outboxId=this.store.enqueue({roomId:thread.roomId,text:this.scheduledTasks.title(thread,text),...this.scheduledTasks.recipients(thread),...(result.report.attachments?.length?{attachments:result.report.attachments}:{}),...(result.report.fileAttachments?.length?{files:result.report.fileAttachments}:{})},
-            {id:'schedule-result:'+scheduledTask.scheduleRunId,threadId:thread.id,revision:thread.revision,epoch:thread.epoch,resultId:result.id,scheduleRunId:scheduledTask.scheduleRunId,hostLinks:result.report.hostLinks});
+          const notice=scheduledTask.authority==='system'&&result.report.status==='needs_input';
+          const text=notice?'本次任务需要补充信息，循环已暂停，请在后台查看并处理。':result.report.shortAnswer;
+          const outboxId=this.store.enqueue({roomId:thread.roomId,text:this.scheduledTasks.title(thread,text),...this.scheduledTasks.recipients(thread),...(!notice&&result.report.attachments?.length?{attachments:result.report.attachments}:{}),...(!notice&&result.report.fileAttachments?.length?{files:result.report.fileAttachments}:{})},
+            {id:'schedule-result:'+scheduledTask.scheduleRunId,threadId:thread.id,revision:thread.revision,epoch:thread.epoch,resultId:result.id,scheduleRunId:scheduledTask.scheduleRunId,...(!notice?{hostResultTexts:result.report.hostResultTexts,hostLinks:result.report.hostLinks}:{})});
           this.scheduledTasks.service.attachRun(scheduledTask.scheduleRunId,{resultId:result.id,outboxId});
           result.status='queued';this.store.saveResult(result);
         });return;
@@ -1037,7 +1048,7 @@ export class Coordinator {
         this.store.enqueue({roomId:thread.roomId,replyToMessageId:this.replyTarget(thread,result.report.coveredInputSeq),text:result.report.shortAnswer,
           ...(result.report.attachments?.length?{attachments:result.report.attachments}:{}),...(result.report.fileAttachments?.length?{files:result.report.fileAttachments}:{})},
           {id:result.id,threadId:thread.id,epoch:result.epoch,revision:result.report.basedOnRevision,resultId:result.id,
-            hostLinks:result.report.hostLinks,hostMemberMemory:result.report.hostMemberMemory,preferenceSourceText:this.workerPreferenceSource(thread.id,result.report.coveredInputSeq)} as Partial<PreferenceOutbox>);
+            hostResultTexts:result.report.hostResultTexts,hostLinks:result.report.hostLinks,hostMemberMemory:result.report.hostMemberMemory,preferenceSourceText:this.workerPreferenceSource(thread.id,result.report.coveredInputSeq)} as Partial<PreferenceOutbox>);
         result.status='queued';this.store.saveResult(result);
       });
     });
@@ -1090,7 +1101,7 @@ export class Coordinator {
       if(action.action==='defer_result'&&result.deferrals<2){result.deferrals++;result.dueAt=Date.now()+action.delayMs;this.store.saveResult(result);return {resultId:result.id,status:'deferred',deferrals:result.deferrals,dueAt:result.dueAt};}
       this.store.enqueue({roomId:result.roomId,replyToMessageId:this.replyTarget(current,result.report.coveredInputSeq),text:result.report.shortAnswer,...(result.report.attachments?.length?{attachments:result.report.attachments}:{}),...(result.report.fileAttachments?.length?{files:result.report.fileAttachments}:{})},
         {id:result.id,threadId:current.id,epoch:result.epoch,revision:result.report.basedOnRevision,resultId:result.id,
-          hostLinks:result.report.hostLinks,preferenceSourceText:this.workerPreferenceSource(current.id,result.report.coveredInputSeq),...(result.report.hostMemberMemory?{hostMemberMemory:result.report.hostMemberMemory}:{})} as Partial<PreferenceOutbox>);
+          hostResultTexts:result.report.hostResultTexts,hostLinks:result.report.hostLinks,preferenceSourceText:this.workerPreferenceSource(current.id,result.report.coveredInputSeq),...(result.report.hostMemberMemory?{hostMemberMemory:result.report.hostMemberMemory}:{})} as Partial<PreferenceOutbox>);
       result.status='queued';this.store.saveResult(result);return {resultId:result.id,status:'queued',outboxId:result.id};
     })),databaseOptions);
     this.resultRetryAt.delete(result.id);

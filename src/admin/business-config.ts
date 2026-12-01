@@ -24,11 +24,11 @@ function settingsFrom(disk: Record<string, unknown>): BusinessSettings {
 }
 function validateReferences(settings: BusinessSettings, disk: Record<string, any>) {
   const skills = new Set((disk.skills ?? []).map((item: any) => item.id));
-  const extensions = new Set((disk.extensions ?? []).filter((item: any) => item.enabled !== false).map((item: any) => item.id));
+  const mcpServers = new Set((disk.mcpServers ?? []).filter((item: any) => item.enabled !== false).map((item: any) => item.id));
   const fields = new Set([...CORE_MEMORY_FIELDS, ...(disk.memory?.fields ?? [])].map((item: any) => item.key));
   for (const profile of Object.values(settings.profiles)) {
     for (const id of profile.skillIds) if (!skills.has(id)) throw new BusinessConfigError('未注册的 Skill ID：' + id);
-    for (const id of profile.extensionIds) if (!extensions.has(id)) throw new BusinessConfigError('扩展未注册或已停用：' + id);
+    for (const id of profile.mcpIds) if (!mcpServers.has(id)) throw new BusinessConfigError('MCP 未注册或已停用：' + id);
     for (const id of profile.memoryFields ?? []) if (!fields.has(id)) throw new BusinessConfigError('未注册的成员字段：' + id);
   }
 }
@@ -60,7 +60,7 @@ function skillMetadata(root: string, path: unknown): { name?: string; descriptio
   } catch { return {}; }
   finally { if (descriptor !== undefined) closeSync(descriptor); }
 }
-function capabilityLabel(disk: Record<string, any>, kind: 'skills' | 'extensions', id: string): { name?: string; description?: string } {
+function capabilityLabel(disk: Record<string, any>, kind: 'skills' | 'mcpServers', id: string): { name?: string; description?: string } {
   const labels = disk.admin?.capabilityLabels?.[kind];
   if (!labels || typeof labels !== 'object' || Array.isArray(labels) || !Object.hasOwn(labels, id)) return {};
   const label = labels[id];
@@ -74,15 +74,15 @@ function capabilityCatalog(root: string, disk: Record<string, any>) {
     return { id: skill.id, ...metadata, description: catalogText(skill.description, 2_000) ?? metadata.description,
       ...capabilityLabel(disk, 'skills', skill.id) };
   });
-  // Use only registry metadata: importing an extension just to describe it would execute code.
-  const extensions = (disk.extensions ?? []).map((extension: any) => ({ id: extension.id, enabled: extension.enabled !== false,
-    ...capabilityLabel(disk, 'extensions', extension.id) }));
+  // Use only registry metadata: starting a server just to describe it would execute code.
+  const mcpServers = (disk.mcpServers ?? []).map((server: any) => ({ id: server.id, enabled: server.enabled !== false,
+    ...capabilityLabel(disk, 'mcpServers', server.id) }));
   const describeField = (field: MemoryFieldDefinition, core: boolean) => ({
     id: field.key, label: field.label, core,
     description: (field.type === 'text-list' ? '记录多项内容' : field.type === 'text-or-list' ? '记录一段文字或多项内容' : '记录一段文字')
       + (core ? '；所有业务默认可用。' : '；在启用此字段的业务中使用。'),
   });
-  return { skills, extensions, memoryFields: [
+  return { skills, mcpServers, memoryFields: [
     ...CORE_MEMORY_FIELDS.map(field => describeField(field, true)),
     ...(disk.memory?.fields ?? []).map((field: MemoryFieldDefinition) => describeField(field, false)),
   ] };
@@ -141,9 +141,10 @@ export function businessHistory(stateDir: string) {
   if (!existsSync(dir)) return [];
   return readdirSync(dir).filter(name => /^[a-f0-9]{64}\.json$/.test(name)).map(name => {
     const value = JSON.parse(readFileSync(join(dir, name), 'utf8'));
-    validateBusinessSettings(value.settings);
     if (value.revision !== businessRevision(value.settings)) throw new BusinessConfigError('业务配置历史校验失败。');
-    return { revision: value.revision, savedAt: value.savedAt, profiles: Object.values(value.settings.profiles).map((profile: any) => profile.name) };
+    const requiresMigration=Object.values(value.settings?.profiles??{}).some((profile:any)=>Object.hasOwn(profile,'extensionIds'));
+    if(!requiresMigration)validateBusinessSettings(value.settings);
+    return { revision: value.revision, savedAt: value.savedAt, requiresMigration, profiles: Object.values(value.settings.profiles).map((profile: any) => String(profile.name??'')) };
   }).sort((a, b) => b.savedAt - a.savedAt).slice(0, 100);
 }
 export function rollbackBusinessSettings(root: string, stateDir: string, input: unknown) {
@@ -152,6 +153,7 @@ export function rollbackBusinessSettings(root: string, stateDir: string, input: 
   const file = join(historyDirectory(stateDir), value.targetRevision + '.json');
   if (!existsSync(file)) throw new BusinessConfigError('找不到该历史版本。', 404);
   const target = JSON.parse(readFileSync(file, 'utf8'));
+  if(Object.values(target.settings?.profiles??{}).some((profile:any)=>Object.hasOwn(profile,'extensionIds')))throw new BusinessConfigError('此历史配置使用已退役的扩展接口，请先离线迁移后再应用。');
   validateBusinessSettings(target.settings);
   if (businessRevision(target.settings) !== value.targetRevision) throw new BusinessConfigError('业务配置历史校验失败。');
   return saveBusinessSettings(root, stateDir, { settings: target.settings, revision: value.revision });
@@ -175,6 +177,6 @@ export function previewBusinessSettings(root: string, value: unknown) {
   return { profileId: profile.id, revision: businessRevision(input.settings),
     router: [ROUTER_PROMPT, channel, businessPrompt(profile, 'router'), persona].filter(Boolean).join('\n\n'),
     worker: [WORKER_PROMPT, channel, businessPrompt(profile, 'worker'), persona].filter(Boolean).join('\n\n'),
-    skillIds: profile.skillIds, extensionIds: profile.extensionIds, memoryFields: profile.memoryFields ?? [], personaError,
+    skillIds: profile.skillIds, mcpIds: profile.mcpIds, memoryFields: profile.memoryFields ?? [], personaError,
     note: '预览包含基础规则、渠道格式、业务指引和人格；当前称呼、成员字段、工具说明及任务上下文在实际调用时按配置注入。' };
 }

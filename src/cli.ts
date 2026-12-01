@@ -10,8 +10,7 @@ import { resolveOneBotImage } from './platform/media.js';
 import { sourceImage } from './runtime/incoming-images.js';
 import { MemoryPublisher } from './platform/memory.js';
 import { evaluateReplay } from './replay.js';
-import { loadExtensions } from './capabilities.js';
-import { hostSdk } from './tools/index.js';
+import { probeMcpServer, probeExecutionBackend } from './diagnostics.js';
 import type { GroupMessage } from './types.js';
 import { acquireInstanceLock } from './instance-lock.js';
 import { AdminServer } from './admin/server.js';
@@ -29,19 +28,18 @@ async function main(){
   if(command==='doctor'){
     const skillIds=new Set(Object.values(config.business?.profiles??{}).flatMap(p=>p.skillIds));
     const skills=config.skills.filter(s=>skillIds.has(s.id)).map(s=>({id:s.id,available:existsSync(join(s.path,'SKILL.md'))}));
-    const extensionIds=new Set(Object.values(config.business?.profiles??{}).flatMap(p=>p.extensionIds));
-    const specs=config.extensions.filter(e=>extensionIds.has(e.id)&&e.enabled!==false);
-    const extensions=[];
-    for(const spec of specs){
-      try{const [module]=await loadExtensions({...config,extensions:[spec]});const checks=await module.diagnose?.(spec.options??{},hostSdk)??[];
-        extensions.push({id:spec.id,available:checks.every(c=>c.available),checks});}
-      catch{extensions.push({id:spec.id,available:false,error:'EXTENSION_UNAVAILABLE'});}
-    }
-    const browser=config.browser?await probeExecutable(config.browser.command):undefined;
+    const mcpIds=new Set(Object.values(config.business?.profiles??{}).flatMap(p=>p.mcpIds));
+    const mcpServers=[];
+    for(const spec of config.mcpServers.filter(server=>mcpIds.has(server.id)&&server.enabled!==false))mcpServers.push({id:spec.id,...await probeMcpServer(spec)});
+    const executionProfiles=[];
+    for(const [id,profile] of Object.entries(config.business?.profiles??{})){const policy=profile.execution??config.execution;executionProfiles.push({id,...(policy?await probeExecutionBackend(policy):{enabled:false,available:true})});}
+    const execution={available:executionProfiles.every(profile=>profile.available),profiles:executionProfiles};
+    const browserEnabled=Object.values(config.business?.profiles??{}).some(profile=>(profile.permissions?.browser??config.permissions?.browser)!==false);
+    const browser=config.browser&&browserEnabled?await probeExecutable(config.browser.command,undefined,config.browser.env):undefined;
     const qq={enabled:config.qq.enabled,configured:!config.qq.enabled||!!qqId(config.qq.selfId)&&!!config.qq.accessToken,groups:config.qq.allowedGroupIds.length,privatePeers:config.qq.privateChat?.enabled?config.qq.privateChat.allowedUserIds.length:0,privateFiles:config.qq.privateFiles?{implementation:config.qq.privateFiles.implementation,version:config.qq.privateFiles.version,verification:'runtime-version-check-and-operator-integration-required'}:'not-configured',zeroTargetsAllowed:true};
-    const checks={skills,extensions,browser,qq,nodeVersion:process.version,routerApiConfigured:!!config.routerApiKey,workerApiConfigured:!!config.workerApiKey};
+    const checks={skills,mcpServers,execution,browser,qq,nodeVersion:process.version,routerApiConfigured:!!config.routerApiKey,workerApiConfigured:!!config.workerApiKey};
     console.log(JSON.stringify({config:safeConfig(config),checks},null,2));
-    if(!qq.configured||skills.some(s=>!s.available)||extensions.some(e=>!e.available)||browser?.available===false)process.exitCode=1;
+    if(!qq.configured||skills.some(s=>!s.available)||mcpServers.some(e=>!e.available)||!execution.available||browser?.available===false)process.exitCode=1;
     return;
   }
   if(command==='replay'){

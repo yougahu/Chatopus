@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { Coordinator } from '../src/coordinator.js';
@@ -624,6 +625,29 @@ describe('scheduled execution through the Coordinator', () => {
     expect(scheduleSends(f)[0].message.text).toContain('后台');
     expect(scheduleSends(f)[0].message.text).not.toContain('confidential');
     f.advance(HOUR_MS); await f.coordinator.tick(); expect(f.runtime.workers).toHaveLength(1);
+  });
+  it('sends the system clarification notice without private result receipts or attachments',async()=>{
+    const f=fixture();f.service.create(ADMIN,task(),'clarification-artifacts');f.advance();await f.coordinator.tick();
+    const request=f.runtime.workers[0],reference='[[result:0123456789abcdef0123456789abcdef]]',text='confidential task details';
+    await finish(f,0,{status:'needs_input',shortAnswer:reference,hostResultTexts:[{threadId:request.thread.id,runId:request.runId,revision:request.thread.revision,reference,text,sha256:createHash('sha256').update(text).digest('hex'),resultId:'captured',pointer:'/answer'}],
+      attachments:[{kind:'image',artifactId:'confidential-image',file:'/unused/image.png',mimeType:'image/png',bytes:1,sha256:'a'.repeat(64)}],
+      fileAttachments:[{kind:'file',artifactId:'confidential-file',file:'/unused/result.txt',name:'result.txt',bytes:1,sha256:'b'.repeat(64)}]});
+    const message=scheduleSends(f)[0].message;expect(message.text).toContain('后台');expect(message.text).not.toContain('confidential');expect(message.attachments).toBeUndefined();expect(message.files).toBeUndefined();
+    const row=f.store.outbox('sent').find(row=>row.id.startsWith('schedule-result:'))!;expect(row.hostResultTexts).toBeUndefined();
+    expect(f.store.result(row.resultId!)?.report.hostResultTexts).toHaveLength(1);
+  });
+
+  it('permits a trusted system profile but blocks a user plan from selecting that profile', async () => {
+    const f=fixture();
+    f.config.mcpServers=[{id:'maintenance-store',command:process.execPath,version:'test'}];
+    f.config.business!.profiles.maintenance={...f.config.business!.profiles.default,name:'Maintenance',mcpIds:['maintenance-store'],execution:{enabled:false,backend:'macos-sandbox',network:'none'}};
+    const system=f.service.create(ADMIN,task({businessProfileId:'maintenance',requiredCapabilityIds:['mcp:maintenance-store'],deliveryMode:'local'}),'system-profile');
+    const user=f.service.create(actor(),task({businessProfileId:'maintenance',requiredCapabilityIds:['mcp:maintenance-store']}),'user-profile');
+    f.advance();await f.coordinator.tick();
+    expect(f.runtime.workers).toHaveLength(1);
+    expect(f.runtime.workers[0].scheduledInput?.businessProfileId).toBe('maintenance');
+    expect(f.service.get(ADMIN,user.id)).toMatchObject({status:'blocked',stateReason:'business_profile_changed'});
+    expect(f.service.runs(ADMIN,system.id).items[0].snapshot.authority).toBe('system');
   });
 
   it('blocks missing required capabilities before dispatch and fences pending delivery when disabled', async () => {

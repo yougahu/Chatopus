@@ -22,7 +22,7 @@ export interface OutboxRow {
   messageDelivery?:{status:string;reason?:string;platformMessageId?:string};
   deliveryResolutions?:import('./delivery-resolution.js').DeliveryResolution[];resolutionVersion?:number;
   resendOf?:string;resendParts?:Record<string,string>;resendActor?:import('./delivery-resolution.js').DeliveryActor;resendRequestKey?:string;independentResend?:boolean;invalidatedParts?:string[];
-  deliveryExpiresAt?:number; scheduleRunId?:string; hostLinks?:import('./tools/reply-links.js').ReplyLink[]; hostLinkTemplate?:string; id: string; message: OutgoingMessage; threadId?: string; associationThreadId?: string; revision?: number; epoch?: number; resultId?: string; kind?: 'acknowledgement'|'handoff'|'immediate';deliveryAttemptId?:string; status: string; attempts: number; dueAt: number; platformMessageId?: string; sentAt?: number; reason?: string;fileDeliveries?:FileDelivery[];fileDeliveryNoticeFor?:string }
+  deliveryExpiresAt?:number; scheduleRunId?:string; hostLinks?:import('./tools/reply-links.js').ReplyLink[]; hostResultTexts?:import('./tools/tool-results.js').ToolTextReceipt[]; hostLinkTemplate?:string; id: string; message: OutgoingMessage; threadId?: string; associationThreadId?: string; revision?: number; epoch?: number; resultId?: string; kind?: 'acknowledgement'|'handoff'|'immediate';deliveryAttemptId?:string; status: string; attempts: number; dueAt: number; platformMessageId?: string; sentAt?: number; reason?: string;fileDeliveries?:FileDelivery[];fileDeliveryNoticeFor?:string }
 export interface ReferenceResolution {
   status:'none'|'resolved'|'unbound'|'missing'|'ambiguous'|'cycle'|'depth_limit';
   threadId?:string;
@@ -311,6 +311,7 @@ export class Store {
   }
   saveRun(id:string,threadId:string,status:string,data:unknown) { this.db.prepare('INSERT INTO runs VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,data=excluded.data').run(id,threadId,status,JSON.stringify(data)); }
   saveResult(result:ResultRow) { this.db.prepare('INSERT INTO results VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,due=excluded.due,data=excluded.data').run(result.id,result.threadId,result.status,result.dueAt,JSON.stringify(result)); }
+  result(id:string):ResultRow|undefined { const row=this.db.prepare('SELECT data FROM results WHERE id=?').get(id);return row?decode(row):undefined; }
   results(status='pending'):ResultRow[] { return this.db.prepare('SELECT data FROM results WHERE status=? ORDER BY due').all(status).map(x=>decode(x)); }
   enqueue(message:OutgoingMessage,meta:Partial<OutboxRow>={}):string {
     if(isPrivateRoom(message.roomId)){

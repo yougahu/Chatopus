@@ -37,7 +37,7 @@ async function fixture(adapter:Adapter,workerTimeoutMs=30_000){
  });
  const config=loadConfig(root,{stateDir:join(root,'state'),routerApiKey:'local-router-key',workerApiKey:'local-worker-key',
   router:{provider:'boe-router',model:'router',maxTokens:4096},worker:{provider:'boe-worker',model:'worker',maxTokens:4096},workerTimeoutMs});
- const runtime=await DshRuntime.create(config,{capabilityFactory:async()=>({tools:[],systemContext:'Test domain',finalizeAnswer:async text=>text+' checked',close:async()=>{}})});
+ const runtime=await DshRuntime.create(config,{capabilityFactory:async()=>({tools:[],systemContext:'Test domain',close:async()=>{}})});
  cleanup.push(()=>runtime.close());return{runtime,created,root};
 }
 
@@ -59,7 +59,7 @@ it('keeps blocked background work on an independent noncompacting production-poo
  const routed=adapter.requests.filter(call=>call.messages.some(m=>m.role==='user'&&m.content.some(b=>b.type==='text'&&b.text.includes('m-current'))));
  expect(routed).toHaveLength(2);expect(routed[0].sessionId).not.toBe(routed[1].sessionId);
  const request:WorkerRequest={thread:{id:'thread',roomId:'room',ownerId:'A',sourceMessageId:message.id,explicit:true,participants:['A'],status:'running',subject:'Current question',summary:'',revision:1,epoch:1,latestInputSeq:1,sessionId:'worker-thread'},runId:'run',workspace:join(root,'worker'),inputs:[{seq:1,revision:1,message,kind:'question'}]};
- expect((await runtime.runWorker(request)).shortAnswer).toBe('Worker answer checked');
+ expect((await runtime.runWorker(request)).shortAnswer).toBe('Worker answer');
  expect(created).toHaveLength(3);expect(created[2].compaction).toMatchObject({summarizationProvider:'boe-worker',summarizationModel:'worker'});
  const firstClose=runtime.close();expect(runtime.close()).toBe(firstClose);await firstClose;
  expect(summaryAborted).toBe(true);expect(await background).toBeInstanceOf(Error);

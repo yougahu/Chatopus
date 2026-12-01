@@ -48,11 +48,11 @@ rg --version
 
 | 配置项 | 后台入口 | 何时需要 |
 | --- | --- | --- |
-| Router、Worker 的模型、API 地址、协议、推理等级和 API Key | 模型 · 插件 | 实际模型问答前补齐；安装和启动后台时可保留占位模型与空密钥 |
-| 业务提示词、人格、房间绑定和已注册的 Skill／扩展／成员字段选择 | 业务 · 提示词 | 按业务需要配置；默认通用助手可先保留空配置 |
-| 唤起关键字（`botCallNames`） | 模型 · 插件 | 默认调用名可直接保留；自定义后需重启机器人 |
+| Router、Worker 的模型、API 地址、协议、推理等级和 API Key | 模型 · 工具 | 实际模型问答前补齐；安装和启动后台时可保留占位模型与空密钥 |
+| 业务提示词、人格、房间绑定和已注册的 Skill／MCP／成员字段选择 | 业务 · 提示词 | 按业务需要配置；默认通用助手可先保留空配置 |
+| 唤起关键字（`botCallNames`） | 模型 · 工具 | 默认调用名可直接保留；自定义后需重启机器人 |
 
-外部 Skill、扩展和成员字段仍需先在部署端安装或注册，后台负责选择和绑定。浏览器、长期记忆、定时任务也可留待后续按需启用，见步骤 8～10。
+外部 Skill、MCP 和成员字段仍需先在部署端安装或注册，后台负责选择和绑定。浏览器、长期记忆、定时任务也可留待后续按需启用，见步骤 8～10。
 
 ### 使用安装脚本（推荐）
 
@@ -146,7 +146,7 @@ chmod 700 "$CHATOPUS_DEPLOY/chatopus"
 "$CHATOPUS_DEPLOY/chatopus" doctor
 ```
 
-`doctor` 会输出脱敏后的配置摘要，并检查已被业务 profile 引用的 Skill、扩展和浏览器命令，同时显示模型密钥是否已配置。它不会调用模型，也不会请求 OpenViking；遇到错误时先修复 `doctor` 报告的问题，再继续启动服务。
+`doctor` 会输出脱敏后的配置摘要，并检查已被业务 profile 引用的 Skill、MCP 和浏览器命令，同时显示模型密钥是否已配置。它不会调用模型，也不会请求 OpenViking；遇到错误时先修复 `doctor` 报告的问题，再继续启动服务。
 
 首次安装尚未配置密钥时，`routerApiConfigured` 和 `workerApiConfigured` 为 `false` 是正常的，模型也可暂时保留 `YOUR_MODEL_ID`；这些状态不阻止启动管理后台。后续补齐密钥后再检查对应标记为 `true`，并通过真实问答验证模型链路。
 
@@ -174,7 +174,7 @@ chatopus admin --port 8092
 ssh -N -L 8092:127.0.0.1:8092 user@your-server
 ```
 
-然后访问 `http://127.0.0.1:8092`。首次安装应看到空的消息和任务列表。**到这里已完成基础安装，无需提前填写模型、API Key 或 QQ 配置。** 后续可在“模型 · 插件”补配 Router、Worker 的模型和密钥，在“业务 · 提示词”配置人格、指引和能力选择；页面详细说明见 [管理后台](admin.md)。
+然后访问 `http://127.0.0.1:8092`。首次安装应看到空的消息和任务列表。**到这里已完成基础安装，无需提前填写模型、API Key 或 QQ 配置。** 后续可在“模型 · 工具”补配 Router、Worker 的模型和密钥，在“业务 · 提示词”配置人格、指引和能力选择；页面详细说明见 [管理后台](admin.md)。
 
 前台命令会持续运行。完成后台配置后，可按 Ctrl-C 停止后台，再按需继续终端验证；需要同时运行时另开终端使用启动脚本。后台与机器人是两个独立进程，最终可一起注册为服务。
 
@@ -184,7 +184,7 @@ ssh -N -L 8092:127.0.0.1:8092 user@your-server
 
 仅在准备使用终端问答或群聊 Agent 时需要完成本节；只安装和启动管理后台时可以跳过。
 
-在后台“模型 · 插件”中，分别填写 Router 和 Worker 的模型名称、API Endpoint、协议、推理强度和 API Key，保存对应角色。后台会将模型配置写入私有 `config.local.json`，将密钥写入 `.env` 的 `ROUTER_API_KEY` / `WORKER_API_KEY`；新模型调用自动读取更新，正在执行的 Worker 保留启动时的配置。密钥不会回显，留空保存表示保留已有密钥。
+在后台“模型 · 工具”中，分别填写 Router 和 Worker 的模型名称、API Endpoint、协议、推理强度和 API Key，保存对应角色。后台会将模型配置写入私有 `config.local.json`，将密钥写入 `.env` 的 `ROUTER_API_KEY` / `WORKER_API_KEY`；新模型调用自动读取更新，正在执行的 Worker 保留启动时的配置。密钥不会回显，留空保存表示保留已有密钥。
 
 #### 手动配置方式（可选，后台保存后无需重复）
 
@@ -248,7 +248,7 @@ chatopus ask '请交给 Worker：计算每箱12支笔、3箱共有多少支；�
 
 预期回答包含 `36`，对应 `runtime/ask/` 子目录中有本次独立验证的状态和工作空间，可在后台切换到最近终端验证数据源核对 Worker、工具轨迹和产物。模型是否遵循指令需要检查实际结果，不能只看命令退出码。
 
-`ask` 会产生真实模型用量，也会执行当前启用的能力；它使用独立状态子目录和内存投递器，不发送 QQ 消息。首次验证保持 Skill、扩展、浏览器、记忆和定时任务关闭，基础链路通过后再逐项启用。
+`ask` 会产生真实模型用量，也会执行当前启用的能力；它使用独立状态子目录和内存投递器，不发送 QQ 消息。首次验证保持 Skill、MCP、浏览器、记忆和定时任务关闭，基础链路通过后再逐项启用。
 
 ### 7. 接入 OneBot 11 和 QQ 群（可选，仅群聊需要）
 
@@ -317,67 +317,13 @@ chatopus serve
 
 `allowedGroupIds` 必须填写至少一个允许的群 ID。Chatopus 接收允许群中的普通消息作为上下文，由 Router 决定是否回应，并忽略自己的消息与私聊。完成前台验证后按 Ctrl-C 停止，进入下文的常驻服务配置。
 
-### 8. 接入外部 Skill、工具和插件（可选）
+### 8. 接入 Skills 与 MCP（可选）
 
-能力目录建议放在用户数据目录或专用部署目录，不要放进源码仓库。例如：
+将 skill 安装到源码仓库外，在 `skills` 注册目录、在 profile 中选择 `skillIds`。需要外部工具时用 `mcpServers` 注册标准 stdio 服务，并选择 `mcpIds`。完整配置和可直接运行的通用脚本方式见 [能力接入](skills.md)。默认均为空；新增业务无需修改宿主源码。
 
-```bash
-mkdir -p "$CHATOPUS_DEPLOY/skills" "$CHATOPUS_DEPLOY/tools"
-```
+脚本执行需要显式配置 `execution`，并通过实际后端隔离测试。共享知识写入使用对应领域服务。运行 `doctor` 验证资源、MCP 目录和执行环境，再用隔离任务验证真实业务；该检查不主动投递消息。
 
-在 `config.local.json` 中注册外部 Skill：
-
-```json
-{
-  "skills": [
-    {
-      "id": "document-reader",
-      "description": "检索文档并保留段落依据",
-      "path": "./skills/document-reader"
-    }
-  ],
-  "extensions": [
-    {
-      "id": "document-tools",
-      "module": "./tools/document-tools.mjs",
-      "version": "1",
-      "enabled": true,
-      "options": {}
-    }
-  ]
-}
-```
-
-先将实际 Skill 放入 `skills/document-reader/`，其中必须有 `SKILL.md`；工具模块必须真实存在，并实现宿主扩展接口。[技能和工具文档](skills.md) 提供可直接创建的最小模块示例。若暂时没有扩展工具，删除上面的扩展注册，并把下面的 `extensionIds` 设为 `[]`。
-
-这里的 `./skills` 与 `./tools` 以部署目录为基准，均在源码仓库外。也支持 `~/` 和绝对路径；JSON 不展开 `$HOME`。只注册能力还不会在当前业务中启用，必须同时修改 profile：
-
-```json
-{
-  "business": {
-    "defaultProfile": "default",
-    "profiles": {
-      "default": {
-        "name": "通用助手",
-        "commonInstructions": "回答要简洁，先给结论。",
-        "routerInstructions": "需要检索和比对材料的任务交给 Worker。",
-        "workerInstructions": "执行工具后核对结果。",
-        "personaText": "语气自然，区分事实、推测与待确认事项。",
-        "skillIds": ["document-reader"],
-        "extensionIds": ["document-tools"],
-        "memoryFields": []
-      }
-    },
-    "roomProfiles": {
-      "qq:100000001:123456789": "default"
-    }
-  }
-}
-```
-
-房间键格式为 `qq:<机器人QQ号>:<群号>`，要与当前账号和群保持一致；未绑定的群使用 `defaultProfile`。能力注册和业务选择对后续新调用生效，已有任务保留启动快照。再次运行 `chatopus doctor`，确认所选 Skill 和扩展均可加载。
-
-启用浏览器时，按 [浏览器接入](skills.md#内置工具浏览器与插件) 安装指定版本的 Playwright MCP 与 Chromium，并配置网络隔离。Cordis/dsh 插件通过顶层 `plugins` 加载，与按业务选择的扩展不同，见 [插件示例](runtime.md#可信-agent-插件)。外部模块属于可信本地代码，宿主不会把它们变成沙箱。
+升级旧部署前先阅读 [迁移步骤](skills-migration.md)。旧 `extensions` 和公开 `plugins` 模块不再加载，不能只改字段名后直接部署。
 
 ### 9. 启用 OpenViking 长期记忆（可选）
 
@@ -533,7 +479,7 @@ npm run smoke:defaults
 | `qq.port` | OneBot 监听端口 | `8083` |
 | `qq.allowedGroupIds` | 允许处理的群 ID 列表 | 空；启用 QQ 前必须至少填写一个 |
 | `botCallNames` | 群聊中触发助手的调用名 | `["助手", "机器人"]`；可稍后在后台修改，真实 @ 也可唤起 |
-| `skills` / `extensions` | 外部 Skill 和扩展工具 | 空 |
+| `skills` / `mcpServers` | 外部 Skill 和MCP 工具 | 空 |
 | `memory.enabled` | 是否启用 OpenViking 记忆 | `false` |
 | `scheduledTasks.enabled` | 是否启用定时任务 | `false` |
 | `business` | profile、房间绑定、人格和能力选择 | `default` profile；可稍后在后台配置 |
@@ -542,7 +488,7 @@ npm run smoke:defaults
 | `routerTurnTimeoutMs` | 单轮 Router 超时 | `120000` |
 | `routerQueueTimeoutMs` | Router 排队超时 | `180000` |
 
-完整字段、代码回退值和热加载范围见 [配置参考](configuration.md)。模型和业务调整用于后续新调用；QQ、调用名、路径、时限、插件、浏览器、Python、记忆后端与定时任务部署参数变更需要重启相应进程。
+完整字段、代码回退值和热加载范围见 [配置参考](configuration.md)。模型和业务调整用于后续新调用；QQ、调用名、路径、时限、执行环境、浏览器、Python、记忆后端与定时任务部署参数变更需要重启相应进程。
 
 ## 备份、升级和迁移
 
@@ -553,7 +499,7 @@ npm run smoke:defaults
 - `$CHATOPUS_DEPLOY/.env`。
 - `$CHATOPUS_DEPLOY/config.local.json`。
 - `$CHATOPUS_DEPLOY/runtime/`，包括 SQLite、WAL、Outbox 和锁状态。
-- 外部 Skill、扩展工具、插件和浏览器配置。
+- 外部 Skill、MCP 工具和浏览器配置。
 - OpenViking 服务端的对应命名空间和数据（如果启用）。
 
 备份前停止机器人和后台写入，再复制完整部署目录；运行中仅复制 SQLite 主文件或把主文件与 WAL 分次复制，都不能保证一致性。需要在线备份时使用 SQLite 支持的一致性备份方式。
@@ -600,7 +546,7 @@ sudo systemctl start chatopus-serve chatopus-admin
 | `ask` 报模型、认证或协议错误 | 检查模型 ID、余额、`baseUrl`、`api`、推理能力和 `.env`；`doctor` 的密钥标记不验证凭据是否有效。 |
 | QQ 客户端无法连接 | 确认 Chatopus 已启动、端口与 `qq.port` 一致、反向 WebSocket 路径正确、Token 一致、`QQ_SELF_ID` 与客户端自 ID 一致。 |
 | 能连接但群里不回复 | 检查 `allowedGroupIds`、调用名、群消息类型和 Chatopus 日志；确认消息不是机器人自己发出的回声。 |
-| `skill unavailable` 或扩展加载失败 | 检查路径是否存在、是否使用 `~/` 或绝对路径、模块依赖是否安装，并再次运行 `doctor`。 |
+| `skill unavailable` 或MCP 连接失败 | 检查路径是否存在、是否使用 `~/` 或绝对路径、模块依赖是否安装，并再次运行 `doctor`。 |
 | OpenViking 未就绪 | 确认 `baseUrl` 可访问、`OPENVIKING_ROOT_API_KEY` 正确、服务的 `/ready` 正常；记忆关闭时不要误判为故障。 |
 | 管理后台端口被占用 | 修改 `admin --port`，或停止占用端口的旧实例；不要把后台直接暴露公网。 |
 | 出现 Outbox `unknown` 或投递超时 | 先保存日志和 Outbox 记录，核对群消息及平台回执后判断是否已投递；未知状态不自动重发。 |
@@ -611,7 +557,7 @@ sudo systemctl start chatopus-serve chatopus-admin
 
 - `.env`、`config.local.json`、SQLite、Outbox 和日志可能包含密钥或聊天内容，应限制权限并安全备份，排除在公开源码和发布包之外。
 - 管理后台默认没有独立登录层，保持回环监听，或放在可信的认证代理之后。
-- 外部 Skill、扩展、插件和浏览器命令属于受信代码；加载前请审核来源、依赖、网络权限和文件权限。
+- 外部 Skill、MCP和浏览器命令属于受信代码；加载前请审核来源、依赖、网络权限和文件权限。
 - 生产环境应限制 `allowedGroupIds`，并为 Router、Worker、OpenViking 使用职责明确的密钥。
 - 模型请求可能产生费用；`ask`、真实群消息、`replay` 和定时任务都可能触发模型调用。
 - Chatopus 只提供 OneBot 适配层，不负责 QQ 账号登录、风控、验证码或第三方客户端维护。
@@ -625,7 +571,7 @@ sudo systemctl start chatopus-serve chatopus-admin
 - [`docs/runtime.md`](runtime.md)：启动、运行、检查和维护。
 - [`docs/scheduled-tasks.md`](scheduled-tasks.md)：定时任务权限和执行规则。
 - [`docs/openviking-operations.md`](openviking-operations.md)：OpenViking 记忆服务运维。
-- [`docs/skills.md`](skills.md)：Skill、扩展、插件和浏览器能力。
+- [`docs/skills.md`](skills.md)：Skill、MCP和浏览器能力。
 - [`SECURITY.md`](../SECURITY.md)：安全边界和敏感信息处理。
 - [`docs/verification.md`](verification.md)：验证、回放和发布前检查。
 - [`docs/releasing.md`](releasing.md)：发布前清单和版本流程。

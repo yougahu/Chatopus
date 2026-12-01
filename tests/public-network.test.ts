@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { request, createServer } from 'node:http';
 import { connect } from 'node:net';
 import { once } from 'node:events';
-import { isPublicAddress, publicLookup, publicWebUrl, PublicWebAccess, resolvePublicHost } from '../src/tools/public-network.js';
+import { isPublicAddress, publicLookup, publicWebUrl, PublicWebAccess, resolvePublicHost, publicResolver, validatePublicDns } from '../src/tools/public-network.js';
 import { PublicWebProxy } from '../src/tools/public-web-proxy.js';
 
 const dns = vi.hoisted(() => ({ lookup: vi.fn() }));
@@ -59,6 +59,45 @@ describe('public web destinations', () => {
   });
 });
 
+describe('explicit public DNS selection',()=>{
+  const config={mode:'doh-json' as const,endpoint:'https://1.1.1.1/dns-query'};
+  it('requires a public IP HTTPS endpoint without credentials, ports or query parameters',()=>{
+    expect(()=>validatePublicDns(config)).not.toThrow();
+    expect(()=>validatePublicDns({mode:'system'})).not.toThrow();
+    for(const endpoint of ['http://1.1.1.1/dns-query','https://resolver.example/dns-query','https://127.0.0.1/dns-query','https://198.18.0.1/dns-query','https://1.1.1.1:8443/dns-query','https://1.1.1.1/dns-query?name=example.org','https://1.1.1.1/dns-query#fragment'])expect(()=>validatePublicDns({...config,endpoint})).toThrow();
+    expect(()=>validatePublicDns({mode:'system',endpoint:config.endpoint})).toThrow();
+  });
+  it('uses the selected HTTPS service, caches answers and never falls back to system fake IP',async()=>{
+    const mocked=vi.spyOn(globalThis,'fetch').mockImplementation(async input=>{
+      const url=new URL(String(input));expect(url.origin+url.pathname).toBe(config.endpoint);expect(url.searchParams.get('name')).toBe('example.org');
+      const type=Number(url.searchParams.get('type'));
+      return new Response(JSON.stringify({Status:0,Answer:type===1?[{type:5,data:'alias.example.org'},{type:1,data:'1.1.1.1'}]:[{type:28,data:'2606:4700:4700::1111'}]}));
+    });
+    const resolve=publicResolver(config);
+    const result=await resolvePublicHost('example.org',resolve);
+    expect(result).toEqual([{address:'1.1.1.1',family:4},{address:'2606:4700:4700::1111',family:6}]);
+    expect(await resolvePublicHost('example.org',resolve)).toEqual(result);expect(mocked).toHaveBeenCalledTimes(2);expect(dns.lookup).not.toHaveBeenCalled();
+  });
+  it('fails closed on reserved answers and retries a failed lookup without caching it',async()=>{
+    const mocked=vi.spyOn(globalThis,'fetch').mockImplementation(async()=>new Response(JSON.stringify({Status:0,Answer:[{type:1,data:'198.18.0.57'}]})));
+    await expect(resolvePublicHost('example.org',publicResolver(config))).rejects.toThrow('reserved');
+    const resolve=publicResolver(config);
+    mocked.mockImplementation(async()=>new Response(JSON.stringify({Status:2})));
+    await expect(resolvePublicHost('example.org',resolve)).rejects.toThrow('DNS status 2');
+    mocked.mockImplementation(async()=>new Response(JSON.stringify({Status:0,Answer:[{type:1,data:'8.8.8.8'}]})));
+    expect(await resolvePublicHost('example.org',resolve)).toEqual([{address:'8.8.8.8',family:4}]);expect(dns.lookup).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['HTTP error',()=>new Response('unavailable',{status:503}),'HTTP 503'],
+    ['oversized answer',()=>new Response(' '.repeat(64001)),'exceeds limit'],
+    ['family mismatch',()=>new Response(JSON.stringify({Status:0,Answer:[{type:28,data:'8.8.8.8'}]})),'family mismatch'],
+    ['empty answer',()=>new Response(JSON.stringify({Status:0,Answer:[]})),'DNS resolved'],
+  ] as const)('rejects %s',async(_name,response,message)=>{
+    vi.spyOn(globalThis,'fetch').mockImplementation(async()=>response());
+    await expect(resolvePublicHost('example.org',publicResolver(config))).rejects.toThrow(message);
+  });
+});
+
 it('authenticates proxy clients and blocks private HTTP/CONNECT destinations, including DNS rebinding', async () => {
   const proxy = new PublicWebProxy(), url = new URL(await proxy.start());
   const auth = 'Basic ' + Buffer.from(url.username + ':' + url.password).toString('base64');
@@ -85,6 +124,7 @@ it('authenticates proxy clients and blocks private HTTP/CONNECT destinations, in
     dns.lookup.mockResolvedValue([{ address: '8.8.8.8', family: 4 }, { address: '127.0.0.1', family: 4 }]);
     expect(await tunnel('example.org:443')).toContain('403');
     expect(await http('http://example.org/')).toBe(502);
+    expect(proxy.diagnostics()).toMatchObject({dns:{mode:'system'},failures:expect.arrayContaining([{host:'example.org',reason:'DNS resolved to a local, private or reserved network destination'}])});
   } finally { await proxy.close(); }
   await expect(proxy.start()).rejects.toThrow('closed');
 });

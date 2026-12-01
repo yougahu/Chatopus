@@ -53,7 +53,7 @@ async function mounted(configure?: (config: Config) => void) {
   const { root, config } = await setup(); const adapter = new PersonaAdapter();
   configure?.(config);
   const native = await NativeAgentRuntime.create({ root: join(root, 'dsh'), adapters: { mock: adapter } });
-  const runtime = await DshRuntime.create(config, { native, capabilityFactory: async () => ({ tools: [], systemContext: '技能约束必须保留', finalizeAnswer: async x => x, close: async () => {} }) });
+  const runtime = await DshRuntime.create(config, { native, capabilityFactory: async () => ({ tools: [], systemContext: '技能约束必须保留', close: async () => {} }) });
   cleanup.push(() => runtime.close());
   return { root, config, adapter, runtime };
 }

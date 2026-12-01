@@ -230,7 +230,7 @@ Regenerate with `npm run notices:write`; verify with `npm run notices:check`. Re
 | [cookie-signature](https://www.npmjs.com/package/cookie-signature/v/1.2.2) | 1.2.2 | MIT | development / transitive / optional |
 | [cookie](https://www.npmjs.com/package/cookie/v/0.7.2) | 0.7.2 | MIT | development / transitive / optional |
 | [cors](https://www.npmjs.com/package/cors/v/2.8.6) | 2.8.6 | MIT | development / transitive / optional |
-| [cross-spawn](https://www.npmjs.com/package/cross-spawn/v/7.0.6) | 7.0.6 | MIT | development / transitive / optional |
+| [cross-spawn](https://www.npmjs.com/package/cross-spawn/v/7.1.2) | 7.1.2 | MIT | development / transitive / optional |
 | [css-select](https://www.npmjs.com/package/css-select/v/7.0.0) | 7.0.0 | BSD-2-Clause | development / transitive / optional |
 | [css-what](https://www.npmjs.com/package/css-what/v/8.0.0) | 8.0.0 | BSD-2-Clause | development / transitive / optional |
 | [cssomnom](https://www.npmjs.com/package/cssomnom/v/0.1.11) | 0.1.11 | Apache-2.0 | development / transitive / optional |

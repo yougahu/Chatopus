@@ -47,7 +47,7 @@ export class McpOperationError extends HarnessError {
   }
 }
 
-/** One private process per domain session. A promise queue serializes ALL calls. */
+/** One private process per run. A promise queue serializes ALL calls. */
 export class PrivateMcp {
   private client?: Client;
   private transport?: StdioClientTransport;
@@ -76,7 +76,7 @@ export class PrivateMcp {
     if (typeof value === 'string') return this.redact(value);
     if (Array.isArray(value)) return value.map(item => this.redactValue(item));
     if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value)
-      .map(([key, item]) => [key, SECRET_KEY.test(key) ? '[redacted]' : this.redactValue(item)]));
+      .map(([key, item]) => [key, SECRET_KEY.test(key) && typeof item === 'string' && item.length ? '[redacted]' : this.redactValue(item)]));
     return value;
   }
 
@@ -183,7 +183,7 @@ export class PrivateMcp {
         const result = await client.callTool({ name, arguments: args }, undefined, { timeout: this.config.timeoutMs ?? 90_000, signal });
         // This is the parsed MCP protocol flag, never a guess from text or nested user data.
         if (result.isError === true) throw await this.failure(name, new Error('MCP tool reported isError=true'), signal, result);
-        return result;
+        return this.redactValue(result) as typeof result;
       } catch (error) { throw await this.failure(name, error, signal); }
     });
   }

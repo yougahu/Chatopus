@@ -12,7 +12,7 @@ const rootFiles = new Set(['.env.example', '.gitignore', '.npmignore', 'AGENTS.m
 const repositoryMetadata = new Set(['.github/workflows/ci.yml']);
 const sourceDirs = new Set(['src', 'scripts', 'tests', 'fixtures', 'docs']);
 const personas = new Set(['personas/default.md', 'personas/concise.md', 'personas/friendly.md']);
-const ignoredDirs = new Set(['.git', '.runtime', '.private', 'node_modules', 'coverage', '__pycache__', 'installed-skills', 'installed-extensions']);
+const ignoredDirs = new Set(['.git', '.runtime', '.private', 'node_modules', 'coverage', '__pycache__', 'installed-skills', 'installed-extensions', 'installed-mcp-servers']);
 const privateName = /^(?:\.env(?!\.example$)|config\.local.*\.json$)|(?:\.private[.-]|\.sqlite(?:[.-]|$)|\.db(?:[.-]|$)|\.log$|\.bak$|\.tgz$|\.tsbuildinfo$|\.py[cod]$)|^\.DS_Store$/i;
 const failures = [];
 const fail = (file, reason) => failures.push({ file, reason });
@@ -84,8 +84,9 @@ if (!(isAbsolute(example.stateDir ?? '') || example.stateDir?.startsWith('~/'))
   fail('config.example.json', 'example stateDir must point outside the source directory');
 }
 const empty = value => Array.isArray(value) && value.length === 0;
-if (![example.skills, example.extensions, example.plugins, example.memory?.fields].every(empty)
+if (![example.skills, example.mcpServers, example.memory?.fields].every(empty)
   || example.memory?.enabled !== false || example.qq?.enabled !== false || !empty(example.qq?.allowedGroupIds)
+  || Object.hasOwn(example, 'extensions') || Object.hasOwn(example, 'plugins') || example.execution?.enabled === true
   || Object.hasOwn(example, 'personaFile') || Object.hasOwn(example, 'roomPersonaFiles')) {
   fail('config.example.json', 'default deployment must have no installed capabilities, custom fields or external persona');
 }
@@ -93,7 +94,7 @@ const business = example.business;
 if (business?.defaultProfile !== 'default' || Object.keys(business?.profiles ?? {}).join() !== 'default'
   || Object.keys(business?.roomProfiles ?? {}).length) fail('config.example.json', 'default business must be a single unbound generic profile');
 for (const profile of Object.values(business?.profiles ?? {})) {
-  if (![profile.skillIds, profile.extensionIds, profile.memoryFields].every(empty)
+  if (![profile.skillIds, profile.mcpIds, profile.memoryFields].every(empty)
     || profile.commonInstructions || profile.routerInstructions || profile.workerInstructions || profile.personaText || profile.personaFile) {
     fail('config.example.json', 'default profile contains custom behavior');
   }

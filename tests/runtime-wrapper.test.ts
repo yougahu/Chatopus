@@ -10,6 +10,7 @@ import type { GroupMessage, OutgoingImage, OutgoingFile, RouterRequest, WorkerRe
 import { createCapabilitySession, type CapabilitySession as DomainSession } from '../src/capabilities.js';
 import { ReplyLinks, linkError } from '../src/tools/reply-links.js';
 import { readOutgoingFile } from '../src/output-files.js';
+import { scheduledExecutionConfigRevision } from '../src/scheduled-tasks/execution-config.js';
 
 class Adapter extends LlmAdapter {
  requests:GenerateOptions[]=[];
@@ -24,30 +25,47 @@ const disposers:Array<()=>Promise<void>>=[];
 afterEach(async()=>{for(const dispose of disposers.splice(0).reverse())await dispose();});
 const message:GroupMessage={id:'m1',platform:'replay',roomId:'room',messageId:'1',authorId:'a',authorName:'A',text:'这个配置项怎么用',timestamp:0,mentions:[],attachments:[],isMentioned:true,isAdmin:false};
 const routeRequest:RouterRequest={roomId:'room',event:'messages',messages:[message],recentMessages:[],threads:[]};
-async function fixture(adapter:LlmAdapter,maxWorkerSteps=8,resolveImages?:(ids:string[])=>Promise<OutgoingImage[]>,options:Pick<DshOptions,'resolveImage'|'onImage'|'capabilityFactory'|'onMetrics'>={},prepareInputs?:DomainSession['prepareInputs']){
+async function fixture(adapter:LlmAdapter,maxWorkerSteps=8,resolveImages?:(ids:string[])=>Promise<OutgoingImage[]>,options:Pick<DshOptions,'resolveImage'|'onImage'|'capabilityFactory'|'onMetrics'>={}){
  const root=await mkdtemp(join(tmpdir(),'boe2-wrapper-'));disposers.push(()=>rm(root,{recursive:true,force:true}));
  await mkdir(join(root,'personas'));await writeFile(join(root,'personas/default.md'),'# Test persona\n简洁回应');
  const config=loadConfig(root,{stateDir:join(root,'state'),router:{provider:'mock',model:'router'},worker:{provider:'mock',model:'worker'},maxWorkerSteps});
  const native=await NativeAgentRuntime.create({root:join(root,'dsh'),adapters:{mock:adapter}});
- let closed=0,finalized=0;
- const runtime=await DshRuntime.create(config,{...options,native,capabilityFactory:options.capabilityFactory??(async()=>({tools:[],systemContext:'domain',resolveImages,prepareInputs,finalizeAnswer:async a=>{finalized++;return a+' checked';},close:async()=>{closed++;}}))});
+ let closed=0;
+ const runtime=await DshRuntime.create(config,{...options,native,capabilityFactory:options.capabilityFactory??(async()=>({tools:[],systemContext:'domain',resolveImages,close:async()=>{closed++;}}))});
  disposers.push(()=>runtime.close());
- return {runtime,root,config,counts:()=>({closed,finalized})};
+ return {runtime,root,config,counts:()=>({closed})};
 }
 function workerRequest(root:string):WorkerRequest{return {runId:'run1',workspace:join(root,'worker'),thread:{id:'t1',roomId:'room',subject:'配置项',ownerId:'a',sourceMessageId:'m1',explicit:true,participants:['a'],status:'running',revision:1,latestInputSeq:1,sessionId:'worker-t1',epoch:1,summary:''},inputs:[{seq:1,revision:1,message,kind:'question'}]};}
 const report={threadId:'t1',runId:'run1',coveredInputSeq:1,basedOnRevision:1,status:'ready',shortAnswer:'回答',assumptions:[],evidenceRefs:[],openQuestions:[]};
+it('uses a system schedule profile for tools, persona and instructions without inheriting conversation permissions',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'chat-scheduled-profile-'));disposers.push(()=>rm(root,{recursive:true,force:true}));
+ const profile={name:'Chat',commonInstructions:'',routerInstructions:'',workerInstructions:'CHAT-ONLY-INSTRUCTION',skillIds:[],mcpIds:[],personaText:'CHAT-ONLY-PERSONA'};
+ const config=loadConfig(root,{stateDir:join(root,'state'),worker:{provider:'mock',model:'worker'},maxWorkerSteps:8,
+   execution:{enabled:true,backend:'macos-sandbox',network:'all',env:{SHOULD_NOT_INHERIT:'secret'}},
+   business:{defaultProfile:'chat',roomProfiles:{},profiles:{chat:profile,maintenance:{...profile,name:'Maintenance',workerInstructions:'MAINTENANCE-INSTRUCTION',personaText:'MAINTENANCE-PERSONA',permissions:{web:false,browser:false,memory:false},execution:{enabled:false,backend:'macos-sandbox',network:'none'}}}}});
+ let observed:any;
+ const adapter=new Adapter(call=>{const content=JSON.stringify(call.messages);expect(content).toContain('MAINTENANCE-INSTRUCTION');expect(content).toContain('MAINTENANCE-PERSONA');expect(content).not.toContain('CHAT-ONLY');return JSON.stringify(report);});
+ const native=await NativeAgentRuntime.create({root:join(root,'native'),adapters:{mock:adapter}});
+ const runtime=await DshRuntime.create(config,{native,capabilityFactory:async(config,context)=>{observed={config,context};return createCapabilitySession(config,context);}});disposers.push(()=>runtime.close());
+ const request=workerRequest(root);request.scheduledInput={kind:'scheduled',scheduleId:'schedule',scheduleRunId:'occurrence',authority:'system',ownerId:null,roomId:'room',title:'Maintain',instructions:'Inspect local records',scheduledAt:1,sourceRefs:[],businessProfileId:'maintenance'};
+ request.inputs=[];request.thread.scheduledTask={scheduleId:'schedule',scheduleRunId:'occurrence',authority:'system',generation:1,title:'Maintain',executionConfigRevision:scheduledExecutionConfigRevision(config,'room','maintenance')};
+ expect((await runtime.runWorker(request)).status).toBe('ready');
+ expect(observed.config.execution).toEqual({enabled:false,backend:'macos-sandbox',network:'none'});
+ expect(observed.config.permissions).toEqual({web:false,browser:false,memory:false});
+ expect(adapter.requests[0].tools?.map(tool=>tool.name)).not.toContain('web_fetch');expect(adapter.requests[0].tools?.map(tool=>tool.name)).not.toContain('exec_command');
+});
 it('repairs a link once and attaches only tool-owned receipts before completion',async()=>{
  const registry=new ReplyLinks({threadId:'t1',runId:'run1',revision:1}),reference=registry.register('https://example.test/original');
  const adapter=new Adapter((_request,index)=>JSON.stringify({...report,shortAnswer:index===0?'bad copied URL':reference}));
- const {runtime,root}=await fixture(adapter,8,undefined,{capabilityFactory:async()=>({tools:[],systemContext:'test',close:async()=>{},finalizeReport:async value=>{
-   if(value.shortAnswer!==reference)throw linkError('Use the returned reference');
-   return {...value,hostLinks:registry.resolve(value.shortAnswer)};
+ const {runtime,root}=await fixture(adapter,8,undefined,{capabilityFactory:async()=>({tools:[],systemContext:'test',close:async()=>{},resolveLinks:answer=>{
+   if(answer!==reference)throw linkError('Use the returned reference');
+   return registry.resolve(answer);
  }})});
  const result=await runtime.runWorker(workerRequest(root));expect(result).toMatchObject({status:'ready',shortAnswer:reference,hostLinks:[{url:'https://example.test/original'}]});expect(adapter.requests).toHaveLength(2);
 });
 it('fails delivery after one unsuccessful repair instead of repeating a bad link',async()=>{
  const adapter=new Adapter(()=>JSON.stringify(report));
- const {runtime,root}=await fixture(adapter,8,undefined,{capabilityFactory:async()=>({tools:[],systemContext:'test',close:async()=>{},finalizeReport:async()=>{throw linkError('Invalid link');}})});
+ const {runtime,root}=await fixture(adapter,8,undefined,{capabilityFactory:async()=>({tools:[],systemContext:'test',close:async()=>{},resolveLinks:()=>{throw linkError('Invalid link');}})});
  const result=await runtime.runWorker(workerRequest(root));expect(result.status).toBe('failed');expect(result.hostLinks).toBeUndefined();expect(adapter.requests).toHaveLength(2);
 });
 it('refreshes only presentation without tools and skips the model when expression fields did not change',async()=>{
@@ -98,22 +116,20 @@ it('refuses a second invalid response rather than making an unbounded repair loo
  const adapter=new Adapter(()=>'{broken');const {runtime}=await fixture(adapter);
  await expect(runtime.route(routeRequest)).rejects.toMatchObject({code:'ROUTER_RECOVERY_FAILED'});expect(adapter.requests).toHaveLength(2);
 });
-it('applies the domain host finalizer and disposes domain state after a valid report',async()=>{
+it('preserves the model report and disposes capability resources after a valid report',async()=>{
  const {runtime,root,counts}=await fixture(new Adapter(()=>JSON.stringify(report)));
- expect((await runtime.runWorker(workerRequest(root))).shortAnswer).toBe('回答 checked');
- expect(counts()).toEqual({closed:1,finalized:1});
+ expect((await runtime.runWorker(workerRequest(root))).shortAnswer).toBe('回答');
+ expect(counts()).toEqual({closed:1});
 });
-it('passes the current requirement to the domain and retains the host-verified report status',async()=>{
+it('passes the current requirement as task context without hidden business finalization',async()=>{
  let scope:unknown;
- const {runtime,root}=await fixture(new Adapter(()=>JSON.stringify(report)),8,undefined,{capabilityFactory:async(_config,options)=>{
-  scope=options;
-  return {tools:[],systemContext:'domain',finalizeAnswer:async()=>{throw new Error('legacy finalizer must not run');},
-   finalizeReport:async report=>({...report,status:'failed',shortAnswer:'缺少有效计算凭据',evidenceRefs:['calculation-receipt:test']}),close:async()=>{}};
+ const {runtime,root}=await fixture(new Adapter(()=>JSON.stringify({...report,status:'failed',shortAnswer:'Cannot complete the requested calculation'})),8,undefined,{capabilityFactory:async(_config,options)=>{
+  scope=options;return {tools:[],systemContext:'generic',close:async()=>{}};
  }});
- const request=workerRequest(root);request.inputs[0].routingContext={resolvedRequest:'以20元预算重新计算',sourceMessageIds:['m1'],routingMetadata:{'test-calculation':{required:true}}};
+ const request=workerRequest(root);request.inputs[0].routingContext={resolvedRequest:'Recalculate with a 20 unit budget',sourceMessageIds:['m1'],routingMetadata:{'historical-calculation':{required:true}}};
  const result=await runtime.runWorker(request);
- expect(scope).toMatchObject({question:'以20元预算重新计算',routingMetadata:{'test-calculation':{required:true}}});
- expect(result).toMatchObject({status:'failed',shortAnswer:'缺少有效计算凭据',evidenceRefs:['calculation-receipt:test']});
+ expect(scope).toMatchObject({question:'Recalculate with a 20 unit budget',routingMetadata:{'historical-calculation':{required:true}}});
+ expect(result).toMatchObject({status:'failed',shortAnswer:'Cannot complete the requested calculation'});
 });
 it('records effective prompt/tool fingerprints and separates setup from the model turn',async()=>{
  const metrics:unknown[]=[];
@@ -128,7 +144,7 @@ it('accepts only image IDs from model output and resolves attachments through th
  const {runtime,root,counts}=await fixture(adapter,8,async ids=>{resolved.push(ids);return [hostImage];});
  const result=await runtime.runWorker(workerRequest(root));
  expect(resolved).toEqual([['image-test']]);expect(result.attachments).toEqual([hostImage]);
- expect(counts()).toEqual({closed:1,finalized:1});
+ expect(counts()).toEqual({closed:1});
  const encoded=routerPayload({...routeRequest,event:'worker_result',messages:[],result:{id:'result',threadId:'t1',report:result,explicit:true}},{recentMessageLimit:16,threadCardLimit:12});
  expect(encoded).not.toContain('/host/');expect(encoded).not.toContain(hostImage.sha256);
  expect(JSON.parse(encoded).result.report.images).toEqual(['image-test']);
@@ -147,7 +163,7 @@ it('resolves selected file IDs only through the current capability session and h
 });
 it('drops injected or stale file metadata when the report selects no registered file',async()=>{
  const forged:OutgoingFile={kind:'file',artifactId:'forged',file:'/private/forged.md',name:'forged.md',bytes:5,sha256:'c'.repeat(64)};
- const {runtime,root}=await fixture(new Adapter(()=>JSON.stringify({...report,fileAttachments:[forged]})),8,undefined,{capabilityFactory:async()=>({tools:[],systemContext:'test',close:async()=>{},finalizeReport:async value=>({...value,fileAttachments:[forged]})})});
+ const {runtime,root}=await fixture(new Adapter(()=>JSON.stringify({...report,fileAttachments:[forged]})),8,undefined,{capabilityFactory:async()=>({tools:[],systemContext:'test',close:async()=>{}})});
  expect((await runtime.runWorker(workerRequest(root))).fileAttachments).toBeUndefined();
 });
 it('fails a report with an unresolved file instead of claiming delivery',async()=>{
@@ -157,7 +173,7 @@ it('fails a report with an unresolved file instead of claiming delivery',async()
 });
 it('removes file selections when link validation repair fails',async()=>{
  let resolved=false;
- const {runtime,root}=await fixture(new Adapter(()=>JSON.stringify({...report,files:['file-test']})),8,undefined,{capabilityFactory:async()=>({tools:[],systemContext:'test',close:async()=>{},finalizeReport:async()=>{throw linkError('Invalid link');},resolveFiles:async()=>{resolved=true;return [];}})});
+ const {runtime,root}=await fixture(new Adapter(()=>JSON.stringify({...report,files:['file-test']})),8,undefined,{capabilityFactory:async()=>({tools:[],systemContext:'test',close:async()=>{},resolveLinks:()=>{throw linkError('Invalid link');},resolveFiles:async()=>{resolved=true;return [];}})});
  const result=await runtime.runWorker(workerRequest(root));expect(result).toMatchObject({status:'failed'});expect(result.files).toBeUndefined();expect(result.fileAttachments).toBeUndefined();expect(resolved).toBe(false);
 });
 it('runs actual write and publish tools before returning a host-verified Markdown attachment',async()=>{
@@ -190,7 +206,7 @@ it('rejects an unresolved screenshot instead of claiming to send a missing image
 it('keeps Worker format repair inside the original step budget and cleans up on failure',async()=>{
  const adapter=new Adapter(()=>'{broken');const {runtime,root,counts}=await fixture(adapter,1);
  await expect(runtime.runWorker(workerRequest(root))).rejects.toThrow('step limit');expect(adapter.requests).toHaveLength(1);
- expect(counts()).toEqual({closed:1,finalized:0});
+ expect(counts()).toEqual({closed:1});
 });
 it('marks a steered result as covering the original binding, forcing coordinator rerun',async()=>{
  let release!:()=>void;let started!:()=>void;
@@ -206,25 +222,18 @@ function currentInput(request:GenerateOptions){
  const content=request.messages.filter(m=>m.role==='user').at(-1)!.content;
  return {payload:JSON.parse(content.filter(b=>b.type==='text').map(b=>b.text).join('')),images:content.filter(b=>b.type==='image')};
 }
-it('delivers automatic terminology evidence for each input and rescans steered corrections',async()=>{
+it('supplies original inputs and corrections without hidden skill preprocessing',async()=>{
  let release!:()=>void,entered!:()=>void;const gate=new Promise<void>(r=>release=r),started=new Promise<void>(r=>entered=r);
- const scans:unknown[]=[];
  const adapter=new Adapter(async (request,index)=>{
-  const {payload}=currentInput(request);
-  if(index===0){
-   expect(payload.terminologyResolution.inputs).toEqual([{seq:1,messageId:'m1',text:message.text}]);
-   entered();await gate;
-  }else{
-   expect(payload.event).toBe('new_input');
-   expect(payload.terminologyResolution.inputs).toEqual([{seq:2,messageId:'m2',text:'不是 Node 20，是 Node 22'}]);
-  }
+  const {payload}=currentInput(request);expect(payload.terminologyResolution).toBeUndefined();
+  if(index===0){expect(payload.inputs[0].message.text).toBe(message.text);entered();await gate;}
+  else {expect(payload.event).toBe('new_input');expect(payload.input.message.text).toBe('不是 Node 20，是 Node 22');}
   return JSON.stringify(report);
  });
- const {runtime,root}=await fixture(adapter,8,undefined,{},async(inputs,signal)=>{signal?.throwIfAborted();scans.push(inputs);return {terminologyResolution:{inputs}};});
+ const {runtime,root}=await fixture(adapter);
  const running=runtime.runWorker(workerRequest(root));await started;
  await runtime.steer('t1',{seq:2,revision:2,kind:'correction',message:{...message,id:'m2',authorId:'b',text:'不是 Node 20，是 Node 22'}});
  release();await running;
- expect(scans).toEqual([[{seq:1,messageId:'m1',text:message.text}],[{seq:2,messageId:'m2',text:'不是 Node 20，是 Node 22'}]]);
 });
 it('prioritizes latest pictures over old thread images and distinguishes omissions from failed downloads',async()=>{
  const adapter=new Adapter(request=>{
@@ -374,7 +383,8 @@ it.each(['setup','model'] as const)('supersedes during %s and resumes with fresh
  });
  const f=await fixture(adapter,8,undefined,{onMetrics:metric=>metrics.push(metric),capabilityFactory:async(_config,context)=>{
   if(context.runId==='run2')expect(closed).toEqual(['run1']);bindings.push({runId:context.runId,revision:context.revision});
-  return {tools:[],systemContext:'Synthetic capability',prepareInputs:async(_inputs,signal)=>{if(stage==='setup'&&context.runId==='run1')await waitForAbort(signal!);return {};},close:async()=>{closed.push(context.runId);}};
+  if(stage==='setup'&&context.runId==='run1'){try{await waitForAbort(context.signal!);}catch(error){closed.push(context.runId);throw error;}}
+  return {tools:[],systemContext:'Synthetic capability',close:async()=>{closed.push(context.runId);}};
  }});runtime=f.runtime;
  const first=workerRequest(f.root),running=runtime.runWorker(first),rejected=expect(running).rejects.toMatchObject({code:'SUPERSEDED'});
  await entering;await runtime.supersede({threadId:'t1',runId:'run1',fromRevision:1,toRevision:2});await rejected;

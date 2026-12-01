@@ -18,40 +18,11 @@ Router 和 Worker 分别配置 `provider`、`model`、`api`、`baseUrl`、`apiKe
 
 角色运行池按完整路由、模型和凭据快照延迟创建原生宿主。新调用读取配置更新，在途 Worker 保留启动时的模型、密钥、业务指引及能力，不被后续保存影响。旧宿主在最后一个调用结束后清理。逻辑任务和持久输入不因模型切换而改变。
 
-模型、业务、人格、skill 和扩展支持新调用热加载；存储、步骤和时限、插件等运行参数需要重启。完整范围及环境变量优先级见 [配置参考](configuration.md#何时生效)。
+模型、业务、人格、skill 和 MCP支持新调用热加载；存储、步骤和时限等运行参数需要重启。完整范围及环境变量优先级见 [配置参考](configuration.md#何时生效)。
 
-## 可信 Agent 插件
+## 能力装配
 
-插件通过运营者配置装载到真实 Cordis Agent 作用域。群聊不能安装或修改插件。插件与业务工具扩展不同：插件直接使用 Agent 服务，扩展通过宿主能力契约提供工具。
-
-```json
-{
-  "plugins": [{
-    "module": "~/.local/share/chatopus/tools/guidance.mjs",
-    "scope": "worker",
-    "options": { "text": "保持解释简洁。" }
-  }]
-}
-```
-
-`scope` 可为 `router`、`worker`（默认）或 `both`，`enabled: false` 禁用。模块支持绝对路径、`~/`、相对配置目录路径、`file:` URL 和可解析的 npm 包；远端 URL 被拒绝。将模块及其依赖安装到所配置的外部目录，包依赖须与宿主 dsh/Cordis 版本匹配。修改插件代码后重启。
-
-上述 `guidance.mjs` 可使用：
-
-```js
-export const name = 'guidance';
-export const inject = ['systemPrompt'];
-export function apply(ctx, options) {
-  ctx.systemPrompt.section({
-    name: 'guidance', order: 20,
-    text: options.text, interpolate: false,
-  });
-}
-```
-
-Agent 首次处理消息前等待插件装配完成。销毁 Agent 时，Cordis 清理所属插件的工具、提示词、监听器及 `ctx.effect()` 资源。普通插件不应使用 `complete: true` 替换完整系统提示词，除非部署明确需要该行为。
-
-本宿主加载显式模块，不解释 dsh CLI 的完整 profile/bundle 配置。安装到另一个 CLI profile 不会自动启用这里的插件。插件属于可信本地代码，安全边界见 [SECURITY](../SECURITY.md)。
+业务只接入普通 skills 和标准 MCP；通用终端在明确配置并验证隔离后启用。内部 Cordis/dsh 组件管理会话、工具和压缩，不提供运营者任意模块 `plugins` 入口。`extensions` 及业务生命周期 hooks 已退役，旧配置必须显式迁移。
 
 ## 上下文与资源
 
@@ -59,10 +30,10 @@ Worker 的原始输入持久化保存，初始上下文有界提供，较长输�
 
 每个 Thread 有持续产物目录 `root=workspace`，当前执行空间为 `root=run`，历史执行资料通过 `root=history` 读取。三者位于配置的 `stateDir` 下；skill 作为共享只读资源。通用写入校验真实路径，拒绝越界和符号链接逃逸。
 
-扩展只能提供其声明的工具与业务字段，不能替换宿主输入、修改报告的任务/执行/修订绑定，或把失败报告改成成功。多个扩展的 `hostTools` 限制取交集，不能增添宿主权限。接口与示例见 [能力接入](skills.md)。
+宿主保持原始输入覆盖、任务/修订绑定、取消、预算和产物校验。领域计算与流程属于 skill 或 MCP；宿主不强制某个业务步骤或替换领域答案。
 
 MCP 图片由原生附件存储接纳，以图片块提供给支持视觉的模型，工具文本不重复携带其 base64。输出图片与文件还需经过宿主校验、产物登记及平台回执；详见 [平台接入](platform.md)。
 
 ## 验证
 
-离线测试覆盖模型与密钥快照、会话独占、角色隔离、插件装配及清理、上下文、压缩、取消和交付。配置中的实际模型或第三方 MCP 可用性需单独验证，参见 [验证方法](verification.md)。
+离线测试覆盖模型与密钥快照、会话独占、角色隔离、MCP 连接及清理、上下文、压缩、取消和交付。配置中的实际模型或第三方 MCP 可用性需单独验证，参见 [验证方法](verification.md)。

@@ -2,19 +2,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm';
 import { NativeAgentRuntime } from '../src/runtime/native.js';
 import { createCapabilitySession, type CapabilitySession, type ToolAuditEvent } from '../src/capabilities.js';
 import { checkedSource, toolFailureReason } from '../src/tools/tool-result.js';
 
 const fixtures=JSON.parse(await readFile(new URL('./fixtures/fetch-sources.json',import.meta.url),'utf8'));
-const extension=fileURLToPath(new URL('./fixtures/source-extension.mjs',import.meta.url));
 const roots:string[]=[],sessions:CapabilitySession[]=[];
 afterEach(async()=>{vi.restoreAllMocks();for(const s of sessions.splice(0))await s.close();for(const r of roots.splice(0))await rm(r,{recursive:true,force:true});});
 async function setup(name:string){
   const root=await mkdtemp(join(tmpdir(),'fetch-evidence-'));roots.push(root);const audit:ToolAuditEvent[]=[];
-  const session=await createCapabilitySession({root,skills:[],extensions:name==='fixture_fetch'?[{id:'source-fixture',module:extension}]:[],python:'/not-installed/python',onAudit:event=>audit.push(event)},
+  const session=await createCapabilitySession({root,skills:[],mcpServers:[],python:'/not-installed/python',onAudit:event=>audit.push(event)},
     {threadId:'t',runId:'r',revision:1,workspace:join(root,'run'),artifactWorkspace:join(root,'artifacts'),question:'核验来源内容'});
   sessions.push(session);return {root,audit,session,call:(args:unknown)=>session.tools.find(t=>t.name===name)!.execute(args)};
 }
@@ -30,7 +28,7 @@ const cases=[...fixtures.map((f:any)=>({...f,body:`<html><head><title>${escape(f
   {name:'normal JSON',status:200,contentType:'application/json',body:JSON.stringify({result:[],total:0}),expected:'ok'},
   {name:'article mentioning CAPTCHA',status:200,body:'<html><head><title>CAPTCHA research</title></head><body><article>A study of CAPTCHA and loading performance. The measured result was 43 seconds.</article></body></html>',expected:'ok'},
 ];
-for(const name of ['web_fetch','fixture_fetch'])describe(name,()=>{
+for(const name of ['web_fetch'])describe(name,()=>{
   it('marks the actual native model tool result as failed, then permits alternate-source recovery',async()=>{
     const f=await setup(name);
     vi.spyOn(globalThis,'fetch').mockResolvedValueOnce(new Response('FDC is loading…',{status:404}))
