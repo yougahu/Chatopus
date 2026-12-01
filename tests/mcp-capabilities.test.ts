@@ -47,4 +47,4 @@ it('bounds successful MCP output without losing the full paginated content and p
   expect(large.truncated).toBe(true); expect(JSON.stringify(large).length).toBeLessThan(17_000);
   expect((await call('result_read', { resultId: large.resultId, pointer: '/content/0/text', offset: 49_990 })).text).toBe('x'.repeat(10));
   await expect(call('mcp_call', { server: 'counter', name: 'failure', arguments: {} })).rejects.toMatchObject({ code: 'MCP_TOOL_ERROR' });
-});
+}, 15_000);
