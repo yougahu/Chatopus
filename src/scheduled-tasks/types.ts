@@ -32,7 +32,8 @@ export interface ScheduleRun {
   deliveryStatus?:string;cancelRequestedAt?:number;error?:string;
 }
 export type ScheduleCommandOp='pause'|'resume'|'cancel'|'run_now'|'stop_run'|'archive';
-export type ScheduleMutation = {op:'create';input:ScheduleInput} | {op:'update';id:string;expectedVersion:number;patch:Partial<ScheduleInput>} |
+export type SchedulePatch=Partial<ScheduleInput>&{appendContent?:string};
+export type ScheduleMutation = {op:'create';input:ScheduleInput} | {op:'update';id:string;expectedVersion:number;patch:SchedulePatch} |
   {op:ScheduleCommandOp;id:string;expectedVersion:number;runId?:string};
 export interface ScheduleBinding {threadId:string;runId:string;revision:number;epoch:number}
 export interface ScheduleCommand {

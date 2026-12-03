@@ -44,6 +44,16 @@ async function fixture(adapter:Adapter,options:Partial<DshOptions>={}){
 }
 
 describe('scheduled task model boundaries',()=>{
+  it('accepts append-only edits with an explicit mode and rejects ambiguous or incomplete patches',async()=>{
+    const mutation={op:'update' as const,id:'s1',expectedVersion:1,patch:{appendContent:'Include a concise conclusion.',executionKind:'worker' as const}};
+    expect(scheduleModelMutationSchema.parse(mutation)).toEqual(mutation);
+    expect(()=>scheduleModelMutationSchema.parse({...mutation,patch:{appendContent:'More detail'}})).toThrow('executionKind');
+    expect(()=>scheduleModelMutationSchema.parse({...mutation,patch:{...mutation.patch,content:'Replacement'}})).toThrow('never both');
+    const propose=vi.fn(async()=>({id:'p1',status:'proposed'}));
+    const worker=createWorkerScheduleTool(request('/tmp'),{query:async()=>[],propose});
+    await worker.execute({operation:'propose',slot:'append',mutation});
+    expect(propose).toHaveBeenCalledWith(mutation,'append',undefined);
+  });
   it('requires an explicit execution mode when either model path edits content',async()=>{
     const operation={op:'update' as const,id:'s1',expectedVersion:1,patch:{content:'Compose a different short story for each run.'}};
     expect(()=>parseRoutesForRequest(JSON.stringify([{action:'manage_schedule',sourceMessageIds:[message.id],operation}]),routerRequest)).toThrow('executionKind');
@@ -154,6 +164,32 @@ describe('explicit scheduled input provenance',()=>{
 });
 
 describe('native scheduled task runtime tools',()=>{
+  it.each(['user','system'] as const)('accepts a %s scheduled report with empty chat-author state without spending a repair',async authority=>{
+    const adapter=new Adapter(()=>text(report({requirementState:{byAuthor:[]},scheduleProposalIds:['']})));
+    const {root,runtime,config}=await fixture(adapter),req=request(root,true);
+    req.scheduledInput!.authority=authority;req.thread.scheduledTask!.authority=authority;
+    if(authority==='user'){req.thread.ownerId='alice';req.thread.participants=['alice'];req.scheduledInput!.ownerId='alice';}
+    req.thread.scheduledTask!.executionConfigRevision=scheduledExecutionConfigRevision(config,req.thread.roomId);
+    const result=await runtime.runWorker(req);
+    expect(result).toMatchObject({status:'ready',shortAnswer:'整理完成，新增3条。'});
+    expect(result.requirementState).toBeUndefined();expect(result.scheduleProposalIds).toBeUndefined();
+    expect(adapter.requests).toHaveLength(1);
+  });
+  it('uses the scheduled report contract on the formatting repair too',async()=>{
+    const adapter=new Adapter((_call,index)=>index===0?[{type:'text-delta',index:0,text:'The report follows: not JSON'},{type:'finish',reason:{kind:'stop'}}]:text(report({requirementState:{byAuthor:[]}})));
+    const {root,runtime,config}=await fixture(adapter),req=request(root,true);
+    req.thread.scheduledTask!.executionConfigRevision=scheduledExecutionConfigRevision(config,req.thread.roomId);
+    expect(await runtime.runWorker(req)).toMatchObject({status:'ready',shortAnswer:'整理完成，新增3条。'});
+    expect(adapter.requests).toHaveLength(2);
+  });
+  it('keeps ordinary chat author validation and scheduled deliverable validation strict',async()=>{
+    const empty=JSON.stringify(report({requirementState:{byAuthor:[]}}));
+    expect(()=>parseReport(empty)).toThrow();
+    expect(()=>parseReport(JSON.stringify(report({shortAnswer:'',requirementState:{byAuthor:[]}})),{scheduled:true})).toThrow();
+    const adapter=new Adapter(()=>text(report({requirementState:{byAuthor:[]}}))),{root,runtime}=await fixture(adapter);
+    await expect(runtime.runWorker(request(root))).rejects.toMatchObject({code:'STRUCTURED_OUTPUT_INVALID'});
+    expect(adapter.requests).toHaveLength(2);
+  });
   it('answers a personal task query through the Router native tool without starting a Worker',async()=>{
     const query=vi.fn(async()=>({items:[{id:'s1',title:'每日记录',version:1}],total:1,hasMore:false}));
     const adapter=new Adapter((call,index)=>index===0?tool('scheduled_tasks_query',{sourceMessageId:message.id,query:{operation:'list'}}):text([{action:'reply_direct',sourceMessageIds:[message.id],text:'你有一个任务：每日记录。'}]));

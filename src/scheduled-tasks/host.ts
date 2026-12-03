@@ -128,13 +128,21 @@ export class ScheduledTaskHost {
     if(mutation.op==='update')return this.service.update(actor,mutation.id,mutation.expectedVersion,mutation.patch,key);
     return this.service.command(actor,mutation.id,mutation.op,mutation.expectedVersion,key,mutation.runId);
   }
-  receipt(value:unknown):string{
-    const result=value as {id?:string;status?:string;nextRunAt?:number|null;receipt?:{scheduleId:string}};
-    if(result.status==='superseded')return '已撤销待提交的任务登记，该提案不会生效。';
-    const id=result.receipt?.scheduleId??result.id??'';
+  receipt(value:unknown,operation?:ScheduleModelMutation['op']):string{
+    const result=value as {id?:string;status?:string;mutation?:ScheduleMutation;receipt?:{scheduleId:string}};
+    if(result.status==='superseded')return '已撤回这次任务安排。';
+    const op=operation??result.mutation?.op;
+    const id=result.receipt?.scheduleId??(result.mutation&&result.mutation.op!=='create'?result.mutation.id:result.id)??'';
     const schedule=id?this.service.get(admin,id):undefined;
-    const next=schedule?.nextRunAt?new Intl.DateTimeFormat('zh-CN',{timeZone:schedule.timezone,dateStyle:'medium',timeStyle:'short'}).format(schedule.nextRunAt)+'（'+schedule.timezone+'）':undefined;
-    return `${schedule?.title??'任务'}：${({active:'已登记',paused:'已暂停',blocked:'暂不可执行',completed:'已完成',cancelled:'已取消'} as Record<string,string>)[schedule?.status??'']??'操作已保存'}。${schedule?'执行方式：'+(schedule.executionKind==='worker'?'届时生成或处理内容':'按原文发送')+'。':''}${next?'下次执行：'+next+'。':''}${schedule?.recipientIds?.length?'收件人：'+schedule.recipientIds.join('、')+'。':''}${result.status==='pending'?'操作已排队，等待服务执行。':''}`;
+    const title=schedule?`“${schedule.title}”`:'任务';
+    if(op==='run_now')return `已收到${title}的立即执行请求。`;
+    if(op==='stop_run')return `已请求停止${title}本次执行。`;
+    if(op==='archive')return `已归档${title}。`;
+    const verb=op==='update'?'已更新':op==='create'?'已安排':({active:'已恢复',paused:'已暂停',blocked:'暂不可执行',completed:'已完成',cancelled:'已取消'} as Record<string,string>)[schedule?.status??'']??'已保存';
+    const next=schedule?.status==='active'&&schedule.nextRunAt?new Intl.DateTimeFormat('zh-CN',{timeZone:schedule.timezone,dateStyle:'medium',timeStyle:'short'}).format(schedule.nextRunAt)
+      +(schedule.timezone!==(this.config.scheduledTasks?.defaultTimezone??'Asia/Shanghai')?`（${schedule.timezone}）`:''):undefined;
+    const state=op==='update'&&schedule&&schedule.status!=='active'?({paused:'任务处于暂停状态。',blocked:'任务仍需处理阻塞原因。'} as Record<string,string>)[schedule.status]??'':'';
+    return `${verb}${title}。${next?'下次'+next+'执行。':state}`;
   }
   private source(thread:StoredThread){
     // Another participant's latest request cannot borrow the owner's older

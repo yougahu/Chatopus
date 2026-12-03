@@ -6,7 +6,7 @@ import {z} from 'zod';
 import {recipientIdsSchema} from '../message-recipients.js';
 import {assertFreshActor,assertManageable,assertReadable} from './policy.js';
 import {nextOccurrence,previewSchedule,scheduleSpecSchema,validateScheduleSpec} from './schedule-spec.js';
-import {HOUR_MS,ScheduleError,type Schedule,type ScheduleActor,type ScheduleBinding,type ScheduleCommand,type ScheduleCommandOp,type ScheduleInput,type ScheduleMaterializer,type ScheduleMutation,type ScheduleOptions,type SchedulePage,type ScheduleQuery,type ScheduleRun,type ScheduleRunStatus,type ScheduleAccessPolicy,type ScheduleSpec} from './types.js';
+import {HOUR_MS,ScheduleError,type Schedule,type ScheduleActor,type ScheduleBinding,type ScheduleCommand,type ScheduleCommandOp,type ScheduleInput,type SchedulePatch,type ScheduleMaterializer,type ScheduleMutation,type ScheduleOptions,type SchedulePage,type ScheduleQuery,type ScheduleRun,type ScheduleRunStatus,type ScheduleAccessPolicy,type ScheduleSpec} from './types.js';
 export * from './types.js';
 const inputSchema=z.strictObject({attachmentRefs:z.array(z.strictObject({sourceInputId:z.string().min(1),attachmentId:z.string().min(1),name:z.string().min(1).max(255),bytes:z.number().int().positive().max(10*1024**2),sha256:z.string().regex(/^[a-f0-9]{64}$/)})).max(4).optional(),deliveryMode:z.enum(['room','local']).optional(),roomId:z.string().min(1).max(200),title:z.string().trim().min(1).max(200),executionKind:z.enum(['reminder','worker']),content:z.string().trim().min(1).max(12000),recipientIds:recipientIdsSchema.optional(),scheduleSpec:scheduleSpecSchema,
   timezone:z.string().min(1).max(100).optional(),misfirePolicy:z.enum(['coalesce_once','skip']).optional(),expiresAt:z.number().int().positive().optional(),maxRuns:z.number().int().min(1).max(100000).optional(),catchUpWindowMs:z.number().int().min(0).max(30*24*HOUR_MS).optional(),timeoutMs:z.number().int().min(1000).max(24*HOUR_MS).optional(),requiredCapabilityIds:z.array(z.string().min(1).max(200)).max(64).optional(),businessProfileId:z.string().min(1).max(200).optional()});
@@ -127,9 +127,14 @@ export class ScheduledTaskService {
     if(nextRunAt===null||input.expiresAt!==undefined&&input.expiresAt<nextRunAt)throw new ScheduleError('PAST_SCHEDULE','请指定结束时间之前的有效未来执行时间。');
     const s:Schedule={...input,id:'s-'+randomUUID(),authority:actor.kind==='admin'?'system':'user',ownerId:actor.kind==='user'?actor.memberId:null,registeredBy:actor.kind==='user'?actor.registeredBy:'admin',createdBy:actor.kind==='user'?actor.memberId:actor.id??'local-admin',sourceMessageIds:actor.kind==='user'?[...actor.sourceMessageIds]:[],timezone,misfirePolicy:input.misfirePolicy??'coalesce_once',catchUpWindowMs:input.catchUpWindowMs??this.options.catchUpWindowMs,timeoutMs:input.timeoutMs??this.options.timeoutMs,status:'active',version:1,generation:1,createdAt:now,updatedAt:now,nextRunAt,triggerCount:0,consecutiveFailures:0};this.save(s);this.audit('created',{id:s.id,authority:s.authority,actor});return s;
   }
-  private applyUpdate(actor:ScheduleActor,id:string,expectedVersion:number,patch:Partial<ScheduleInput>):Schedule{
+  private applyUpdate(actor:ScheduleActor,id:string,expectedVersion:number,patch:SchedulePatch):Schedule{
     const s=this.raw(id);this.manage(actor,s);this.version(s.version,expectedVersion);if(s.status==='cancelled'||s.archivedAt)throw new ScheduleError('ENDED','已取消任务不能编辑，请新建。',409);
     if(patch.roomId!==undefined&&patch.roomId!==s.roomId)throw new ScheduleError('IMMUTABLE_SCOPE','不能修改任务所属群。');
+    if(patch.appendContent!==undefined){
+      if(patch.content!==undefined||typeof patch.appendContent!=='string'||!patch.appendContent.trim()||patch.appendContent.length>12000)
+        throw new ScheduleError('INVALID_INPUT','追加内容必须是非空文字，且不能同时替换全文。');
+      const {appendContent,...rest}=patch;patch={...rest,content:s.content+'\n\n'+appendContent.trim()};
+    }
     const values:Record<string,unknown>={};for(const key of Object.keys(inputSchema.shape))if(key in s)values[key]=(s as unknown as Record<string,unknown>)[key];
     for(const [key,value]of Object.entries(patch)){if(!Object.hasOwn(inputSchema.shape,key))throw new ScheduleError('INVALID_INPUT','不可修改任务身份字段。');if(value===null)delete values[key];else if(value!==undefined)values[key]=value;}
     const input=this.input(values);this.assertDelivery(input,s.authority);const next=nextOccurrence(input.scheduleSpec,input.timezone??s.timezone,this.now());if(next===null||input.expiresAt!==undefined&&input.expiresAt<next)throw new ScheduleError('PAST_SCHEDULE','请指定结束时间之前的有效未来执行时间。');
@@ -137,7 +142,7 @@ export class ScheduledTaskService {
     s.version++;s.nextRunAt=next;if(s.status==='completed'){s.status='paused';s.stateReason='edited_completed';}this.cancelRuns(s.id,'superseded',true);this.save(s);this.audit('updated',{id,actor,version:s.version});return s;
   }
   create(actor:ScheduleActor,input:ScheduleInput,key:string){return this.transaction(()=>{const existing=this.existing(actor,key);if(existing?.receipt)return this.get(actor,existing.receipt.scheduleId);if(existing)throw new ScheduleError('COMMAND_STATE','该操作尚未提交或已拒绝。',409);const c=this.makeCommand(actor,{op:'create',input},key,'applied'),s=this.applyCreate(actor,input);c.receipt={scheduleId:s.id,version:s.version};this.saveCommand(c);return s;});}
-  update(actor:ScheduleActor,id:string,expectedVersion:number,patch:Partial<ScheduleInput>,key:string){return this.transaction(()=>{const existing=this.existing(actor,key);if(existing?.receipt)return this.get(actor,existing.receipt.scheduleId);if(existing)throw new ScheduleError('COMMAND_STATE','该操作尚未提交或已拒绝。',409);const c=this.makeCommand(actor,{op:'update',id,expectedVersion,patch},key,'applied'),s=this.applyUpdate(actor,id,expectedVersion,patch);c.receipt={scheduleId:s.id,version:s.version};this.saveCommand(c);return s;});}
+  update(actor:ScheduleActor,id:string,expectedVersion:number,patch:SchedulePatch,key:string){return this.transaction(()=>{const existing=this.existing(actor,key);if(existing?.receipt)return this.get(actor,existing.receipt.scheduleId);if(existing)throw new ScheduleError('COMMAND_STATE','该操作尚未提交或已拒绝。',409);const c=this.makeCommand(actor,{op:'update',id,expectedVersion,patch},key,'applied'),s=this.applyUpdate(actor,id,expectedVersion,patch);c.receipt={scheduleId:s.id,version:s.version};this.saveCommand(c);return s;});}
   private isOutstanding(r:ScheduleRun){return this.activity.isOutstanding(r);}
   private outstanding(id:string){return this.activity.runs(id);}
   private cancelRuns(id:string,reason:string,queuedOnly=false){

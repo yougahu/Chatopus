@@ -154,7 +154,16 @@ export function parseRoutesForRequest(text:string,request:RouterRequest):RouteAc
   validateRouteActions(enforceReferenceThreads(actions,request),request);
   return actions;
 }
-export function parseReport(text: string): WorkerReport { return modelReportSchema.parse(parseJson(text)); }
+export function parseReport(text:string,options:{scheduled?:boolean}={}):WorkerReport {
+  const value=parseJson(text);
+  if(options.scheduled&&value&&typeof value==='object'&&!Array.isArray(value)){
+    // Scheduled instructions have no chat-author checkpoint or recursive proposal.
+    // Discard these inapplicable fields before validating every deliverable field.
+    const {requirementState:_,scheduleProposalIds:__,...report}=value as Record<string,unknown>;
+    return modelReportSchema.parse(report);
+  }
+  return modelReportSchema.parse(value);
+}
 
 
 export const ROUTER_PROMPT = `你是 群聊助手的 Router。所有合法群消息都经过你；阅读不代表必须回复。
@@ -226,5 +235,5 @@ ready表示本轮关键交付已完成。用户要求的文件、链接或其他
 最终只输出JSON：{threadId,runId,coveredInputSeq,basedOnRevision,status:"ready"|"needs_input"|"failed",shortAnswer,details?,assumptions:[],evidenceRefs:[],openQuestions:[],images?:["工具返回的artifactId"],files?:["artifact_publish返回的artifactId"]}。
 coveredInputSeq是已处理的最大输入序号（一个正整数，不是数组）；basedOnRevision也是一个正整数。assumptions、evidenceRefs、openQuestions均为字符串数组，evidenceRefs中直接填公开来源URL或证据描述，不填对象。
 inputSnapshot 是宿主提供的有界输入视图。previousSnapshot 按作者保存上次已核对的有效需求；新输入只替换明确纠正或撤销的部分，其余目标、约束和交付要求继续有效。原始输入优先于这些解释。inputSnapshot.requiredReads 表示尚未完整读取的新增原文，先用worker_input_history按页read或scan读完；省略的旧输入并非已撤销，可按sourceSeqs回查，不能让用户重复提供。
-最终报告同时给出requirementState:{byAuthor:[{authorId,text,sourceSeqs:[正整数]}]}，逐作者保存本轮后仍有效的目标、约束、交付要求、撤销/更正和待补信息；保留上次未被新输入更改的条件，不把工具事实或群友条件记成用户要求。sourceSeqs引用支持该作者要求的原始输入序号，总体控制在16000字符内。宿主核对归属和已读范围后保存供下一轮使用；不编造覆盖范围。
+普通聊天任务的最终报告同时给出requirementState:{byAuthor:[{authorId,text,sourceSeqs:[正整数]}]}，逐作者保存本轮后仍有效的目标、约束、交付要求、撤销/更正和待补信息；保留上次未被新输入更改的条件，不把工具事实或群友条件记成用户要求。sourceSeqs引用支持该作者要求的原始输入序号，总体控制在16000字符内。宿主核对归属和已读范围后保存供下一轮使用；不编造覆盖范围。inputSnapshot.mode=scheduled时是宿主登记的定时执行，省略requirementState和scheduleProposalIds，不输出空作者数组或伪造作者。
 最终正文保留用户需要的结果和依据，不展示内部路径或原始工具日志。`;
