@@ -404,7 +404,7 @@ Regenerate with `npm run notices:write`; verify with `npm run notices:check`. Re
 | [which](https://www.npmjs.com/package/which/v/2.0.2) | 2.0.2 | ISC | development / transitive / optional |
 | [why-is-node-running](https://www.npmjs.com/package/why-is-node-running/v/2.3.0) | 2.3.0 | MIT | development / transitive / optional |
 | [wrappy](https://www.npmjs.com/package/wrappy/v/1.0.2) | 1.0.2 | ISC | development / transitive / optional |
-| [ws](https://www.npmjs.com/package/ws/v/8.22.1) | 8.22.1 | MIT | direct runtime |
+| [ws](https://www.npmjs.com/package/ws/v/8.23.1) | 8.23.1 | MIT | direct runtime |
 | [yaml](https://www.npmjs.com/package/yaml/v/2.9.1) | 2.9.1 | ISC | direct runtime |
 | [yocto-queue](https://www.npmjs.com/package/yocto-queue/v/1.2.2) | 1.2.2 | MIT | development / transitive / optional |
 | [zod-to-json-schema](https://www.npmjs.com/package/zod-to-json-schema/v/3.25.2) | 3.25.2 | ISC | development / transitive / optional |
