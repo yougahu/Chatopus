@@ -144,17 +144,53 @@ function manage(runtime: TaskRuntime, operation: ScheduleModelMutation) {
 }
 
 describe('scheduled execution through the Coordinator', () => {
+  it('edits and appends a user plan through scoped queries, confirms briefly, and executes the saved requirements after restart',async()=>{
+    const f=fixture();manage(f.runtime,modelCreate({content:'Summarize the saved notes.',recipientIds:['301'],scheduleSpec:{kind:'interval',anchorAt:Date.now()+HOUR_MS,intervalMs:HOUR_MS}}));
+    await f.coordinator.receive(message('new-plan'));await f.coordinator.drain();
+    const original=f.service.list(ADMIN).items[0];
+    const createReceipt=f.publisher.messages.at(-1)!.message.text;
+    expect(createReceipt).toContain('已安排');expect(createReceipt).not.toMatch(/s-[a-f0-9-]+|301|执行方式|收件人/);
+    f.runtime.decide=async(req,tools)=>{
+      const found=await tools[0].execute({sourceMessageId:req.messages[0].id,query:{operation:'get',id:original.id}}) as {id:string;version:number};
+      return [{action:'manage_schedule',sourceMessageIds:[req.messages[0].id],operation:{op:'update',id:found.id,expectedVersion:found.version,patch:{executionKind:'worker',appendContent:'Include the date and a conclusion.'}}}];
+    };
+    const addition=message('append-plan',{text:'以后也加上日期和结论。'});
+    await f.coordinator.receive(addition);await f.coordinator.receive(addition);await f.coordinator.drain();
+    const appended=f.service.get(ADMIN,original.id);
+    expect(appended.content).toBe(original.content+'\n\nInclude the date and a conclusion.');
+    expect(f.service.list(ADMIN).total).toBe(1);
+    expect(f.publisher.messages.at(-1)!.message.text).toContain('已更新');
+    expect(f.publisher.messages.at(-1)!.message.text).not.toContain(original.id);
+    manage(f.runtime,{op:'update',id:original.id,expectedVersion:appended.version,patch:{executionKind:'worker',content:'Summarize the saved notes and include the date, without a conclusion.'}});
+    await f.coordinator.receive(message('replace-plan'));await f.coordinator.drain();
+    const updated=f.service.get(ADMIN,original.id);
+    expect(updated).toMatchObject({ownerId:original.ownerId,recipientIds:original.recipientIds,scheduleSpec:original.scheduleSpec});
+    await f.restart();f.advance(updated.nextRunAt!-Date.now());await f.coordinator.tick();
+    expect(f.runtime.workers[0].scheduledInput?.instructions).toBe(updated.content);
+    await finish(f,0);expect(f.service.list(ADMIN).total).toBe(1);
+  });
+  it('confirms an edited paused plan without implying that it will run',async()=>{
+    const f=fixture();manage(f.runtime,modelCreate());await f.coordinator.receive(message('create-paused'));
+    const original=f.service.list(ADMIN).items[0];
+    f.service.command(ADMIN,original.id,'pause',original.version,'pause');
+    const paused=f.service.get(ADMIN,original.id);
+    manage(f.runtime,{op:'update',id:paused.id,expectedVersion:paused.version,patch:{executionKind:'worker',appendContent:'Include the date.'}});
+    await f.coordinator.receive(message('edit-paused'));
+    expect(f.publisher.messages.at(-1)!.message.text).toContain('已更新');
+    expect(f.publisher.messages.at(-1)!.message.text).toContain('暂停');
+    expect(f.publisher.messages.at(-1)!.message.text).not.toContain('下次');
+  });
   it('changes a fixed reminder into generated content and mentions the addressed member',async()=>{
     const f=fixture();
     manage(f.runtime,modelCreate({executionKind:'reminder',content:'A short fixed story.',scheduleSpec:{kind:'cron',expression:'0 23 * * *'},timezone:'Asia/Shanghai'}));
     await f.coordinator.receive(message('create'));await f.coordinator.drain();
     const before=f.service.list(ADMIN).items[0];
-    expect(f.publisher.messages.some(m=>m.message.text.includes('执行方式：按原文发送'))).toBe(true);
+    expect(f.publisher.messages.at(-1)!.message.text).toContain('已安排');
     manage(f.runtime,{op:'update',id:before.id,expectedVersion:before.version,patch:{executionKind:'worker',content:'Compose a vivid bedtime story with a beginning, turn and ending.',recipientIds:['301']}});
     await f.coordinator.receive(message('edit'));await f.coordinator.drain();
     const updated=f.service.get(ADMIN,before.id);
     expect(updated).toMatchObject({executionKind:'worker',recipientIds:['301'],scheduleSpec:before.scheduleSpec,timezone:before.timezone});
-    expect(f.publisher.messages.some(m=>m.message.text.includes('执行方式：届时生成或处理内容'))).toBe(true);
+    expect(f.publisher.messages.at(-1)!.message.text).toContain('已更新');
     f.advance(updated.nextRunAt!-Date.now());await f.coordinator.tick();
     expect(f.runtime.workers[0].scheduledInput).toMatchObject({instructions:updated.content,recipientIds:['301']});
     expect(scheduleSends(f)).toHaveLength(0);
@@ -167,7 +203,7 @@ describe('scheduled execution through the Coordinator', () => {
     const f=fixture();manage(f.runtime,modelCreate({executionKind:'reminder',content:'Remember the meeting.',recipientIds:['302','303','302']}));
     await f.coordinator.receive(message('recipient-request'));
     const schedule=f.service.list(ADMIN).items[0];expect(schedule.recipientIds).toEqual(['302','303']);
-    expect(f.publisher.messages.some(m=>m.message.text.includes('收件人：302、303'))).toBe(true);
+    expect(f.publisher.messages.at(-1)!.message.text).not.toMatch(/302|303|收件人|执行方式/);
     await f.restart();f.advance();await f.coordinator.tick();
     expect(scheduleSends(f)).toHaveLength(1);
     expect(scheduleSends(f)[0].message).toEqual({roomId:ROOM,text:'Remember the meeting.',recipientIds:['302','303']});
@@ -288,7 +324,7 @@ describe('scheduled execution through the Coordinator', () => {
     expect(schedule).toMatchObject({ ownerId: '301', registeredBy: 'router', authority: 'user', roomId: ROOM });
     const receipt=f.store.outbox().filter(row => row.id.startsWith('schedule-control:'));
     expect(receipt).toHaveLength(1);
-    expect(receipt[0].message.text).toContain(schedule.title+'：已登记。');
+    expect(receipt[0].message.text).toContain('已安排“'+schedule.title+'”。');
     expect(receipt[0].message.text).not.toContain(schedule.id);
     let page: any;
     f.runtime.decide = async (request, tools) => {
@@ -311,7 +347,7 @@ describe('scheduled execution through the Coordinator', () => {
     await finish(f, 0, { shortAnswer: 'Finished the current work.', scheduleProposalIds: [proposal.id] });
     const schedule = f.service.list(ADMIN).items[0];
     expect(schedule).toMatchObject({ ownerId: '301', authority: 'user', registeredBy: 'worker', sourceMessageIds: [`${ROOM}:work`] });
-    const confirmation=f.publisher.messages.find(m => m.message.text.includes(schedule.title) && m.message.text.includes('已登记'));
+    const confirmation=f.publisher.messages.find(m => m.message.text.includes(schedule.title) && m.message.text.includes('已安排'));
     expect(confirmation).toBeDefined();expect(confirmation!.message.text).not.toContain(schedule.id);
     manage(f.runtime, { op: 'cancel', id: schedule.id, expectedVersion: schedule.version });
     await f.coordinator.receive(message('cancel'));

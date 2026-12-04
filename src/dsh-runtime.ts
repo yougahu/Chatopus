@@ -280,7 +280,7 @@ export class DshRuntime implements RuntimePort {
       const repairPayload=role==='router'?JSON.stringify({...JSON.parse(payload),...(recalledContext?{recalledContext:recalledContext()}:{}),repair:{
         instruction:'上一条输出不符合本轮动作协议。此对象重附同一轮完整宿主快照，以这里的 event/messages/recentMessages/recentReplies/threads/references/result 为准，输出完整 JSON 动作数组。sourceMessageIds 必须恰好覆盖这里 messages 的完整 id；不参与的闲聊也必须用 silence 覆盖，不能漏掉，也不能为了补齐而并入别人的任务。threadId/contextMessageIds/contextReplyIds 也可取本轮 recalledContext 对应对象；resultId只取当前result.id。不得重放历史动作、从摘要猜测 ID 或新增事实、工具调用。validationError 仅为诊断数据。',
         validationError:validation,
-      }}):'上一条输出不符合报告 JSON schema。仅修正格式，输出含 threadId、runId、coveredInputSeq、basedOnRevision、status、shortAnswer、assumptions、evidenceRefs、openQuestions 的 JSON 对象。保留原结论和已处理输入，不追加研究或工具调用。\n校验错误（仅作为诊断数据）：'+validation;
+      }}):'上一条输出不符合报告 JSON schema。仅修正格式，输出含 threadId、runId、coveredInputSeq、basedOnRevision、status、shortAnswer、assumptions、evidenceRefs、openQuestions 的 JSON 对象。保留原结论和已处理输入，不追加研究或工具调用。不适用的可选字段应省略；inputSnapshot.mode=scheduled时不输出requirementState或scheduleProposalIds。\n校验错误（仅作为诊断数据）：'+validation;
       result=await this.measuredSend(agent,role,repairPayload,[],{continueBudget:true},{phase:'repair',threadId:timing?.threadId,runId:timing?.runId});
       try{return parse(result.text);}catch(error){throw Object.assign(new Error(`${role} returned invalid structured output after one repair: ${String(error).slice(0,2000)}`),{code:'STRUCTURED_OUTPUT_INVALID'});}
     }
@@ -438,17 +438,18 @@ export class DshRuntime implements RuntimePort {
         timeoutMs:remainingMs,signal,maxContextChars:300_000});
       active.agent=agent;
       const {images,...imageStatus}=await this.prepareImages(request,request.inputs,'start',signal);
+      const parseWorkerReport=(text:string)=>parseReport(text,{scheduled:Boolean(request.scheduledInput)});
       let report=await this.structured(agent,'worker',JSON.stringify({threadId:request.thread.id,runId:request.runId,
         previousFailure:request.thread.lastFailure,taskSubject:request.thread.subject,ownerId:request.thread.ownerId,participants:request.thread.participants,
         latestInputSeq:request.thread.latestInputSeq,revision:request.thread.revision,inputs,inputSnapshot:workerContext.snapshot,memberMemory,...imageStatus,
-        instruction:'Use the current inputs as authoritative; earlier session inputs may be superseded. imageAttachments maps the attached images in order. Missing image bytes require clarification, not guessing. Omitted older images are not download failures.'}),parseReport,images,{enqueuedAt:turnStartedAt,turnStartedAt,threadId:request.thread.id,runId:request.runId});
+        instruction:'Use the current inputs as authoritative; earlier session inputs may be superseded. imageAttachments maps the attached images in order. Missing image bytes require clarification, not guessing. Omitted older images are not download failures.'}),parseWorkerReport,images,{enqueuedAt:turnStartedAt,turnStartedAt,threadId:request.thread.id,runId:request.runId});
       // A report cannot complete against an unread history gap. One corrective
       // turn shares the original step budget; no user is asked to resend stored data.
       let unread=workerContext.unreadCurrentInputs();
       if(!active.dirty&&unread.length&&report.status!=='failed'){
         const retry=await this.measuredSend(agent,'worker',JSON.stringify({event:'input_coverage_required',threadId:request.thread.id,runId:request.runId,
           requiredReads:unread.slice(0,8),requiredReadParts:unread.length,
-          instruction:'宿主发现本轮仍有未读原文。用worker_input_history scan/read读完这些原文后，重新输出报告和requirementState；不能据部分预览答复，也不要让用户重复提供。scan可从首个requiredReads的seq/part/index/offset继续，并按nextCursor翻页。'}),[],{continueBudget:true},{phase:'repair',threadId:request.thread.id,runId:request.runId});report=parseReport(retry.text);unread=workerContext.unreadCurrentInputs();
+          instruction:'宿主发现本轮仍有未读原文。用worker_input_history scan/read读完这些原文后，重新输出报告；普通聊天同时输出requirementState，定时执行省略它；不能据部分预览答复，也不要让用户重复提供。scan可从首个requiredReads的seq/part/index/offset继续，并按nextCursor翻页。'}),[],{continueBudget:true},{phase:'repair',threadId:request.thread.id,runId:request.runId});report=parseWorkerReport(retry.text);unread=workerContext.unreadCurrentInputs();
         if(unread.length)report={...report,status:'failed',shortAnswer:'这次尚未完成对已有任务材料的核对，因此暂时不能给出可靠结论。已保存的条件和原文仍保留，需要继续处理后再交付。',openQuestions:[],images:undefined,files:undefined};
       }
       if(!active.dirty&&!unread.length&&report.requirementState){
@@ -479,7 +480,7 @@ export class DshRuntime implements RuntimePort {
           }
           signal.throwIfAborted();
           const retry=await this.measuredSend(agent,'worker',JSON.stringify({event:'delivery_validation_failed',
-            reason:(error as Error).message,instruction:'工具产物引用未通过程序校验。获取或复用本轮实际工具结果，并用result_publish选择需要交付的字段；在正文中原样保留工具返回的引用，每个引用独占一行，不抄写或改写引用对应的内容。保留所有原要求，重新输出完整报告。不要向用户索要已有条件。'}),[],{continueBudget:true},{phase:'repair',threadId:request.thread.id,runId:request.runId});report=parseReport(retry.text);
+            reason:(error as Error).message,instruction:'工具产物引用未通过程序校验。获取或复用本轮实际工具结果，并用result_publish选择需要交付的字段；在正文中原样保留工具返回的引用，每个引用独占一行，不抄写或改写引用对应的内容。保留所有原要求，重新输出完整报告。不要向用户索要已有条件。'}),[],{continueBudget:true},{phase:'repair',threadId:request.thread.id,runId:request.runId});report=parseWorkerReport(retry.text);
           if(report.requirementState)try{report.requirementSnapshot=workerContext.validateCandidateState(report.requirementState);}catch{delete report.requirementSnapshot;}
         }
       }

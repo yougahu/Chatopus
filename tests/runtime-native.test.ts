@@ -32,6 +32,59 @@ async function mount(adapter:LlmAdapter,root?:string){
   const runtime=await NativeAgentRuntime.create({root,adapters:{mock:adapter}});runtimes.push(runtime);return {runtime,root};
 }
 const model={provider:'mock',model:'test-model'};
+function phasedResponse(phases=['commentary','final_answer']):StreamChunk[]{
+ const texts=['Checking the requested result.','{"status":"ready"}'];
+ const chunks:StreamChunk[]=texts.flatMap((text,index)=>[
+  {type:'block-start' as const,index,blockType:'text' as const},
+  {type:'block-end' as const,index,block:{type:'text' as const,text}},
+ ]);
+ return [...chunks,{type:'usage',usage:{inputTokens:10,outputTokens:5}},{type:'finish',reason:{kind:'stop'},replayState:{
+  response:{kind:'pi-ai',version:2,api:'openai-responses',provider:model.provider,model:model.model,stopReason:'stop'},
+  blocks:texts.map((_text,index)=>({type:'text',textSignature:JSON.stringify({v:1,id:`message-${index}`,phase:phases[index]})})),
+ }}];
+}
+it('returns only final answer text while preserving commentary in model history and usage',async()=>{
+ const adapter=new ScriptAdapter((_request,index)=>index===0?phasedResponse():textResponse('continued'));
+ const {runtime,root}=await mount(adapter),agent=await runtime.start({id:'phased-result',model,cwd:root,systemPrompt:'Worker'});
+ const result=await agent.send('Return the report.');
+ expect(result.text).toBe('{"status":"ready"}');expect(result.usage).toEqual({inputTokens:10,outputTokens:5});
+ await agent.send('Continue.');
+ const previous=adapter.requests[1].messages.find(message=>message.role==='assistant');
+ expect(previous?.content).toEqual([{type:'text',text:'Checking the requested result.'},{type:'text',text:'{"status":"ready"}'}]);
+});
+it('keeps phase metadata aligned when reasoning separates commentary from the final answer',async()=>{
+ const adapter=new ScriptAdapter(()=>{
+  const chunks=phasedResponse(),finish=chunks.at(-1)!;
+  if(finish.type!=='finish')throw new Error('Missing finish');
+  chunks.splice(2,0,{type:'block-start',index:2,blockType:'reasoning'},{type:'block-end',index:2,block:{type:'reasoning',text:'Consider the request.'}});
+  const state=finish.replayState!;
+  finish.replayState={...state,blocks:[state.blocks![0],{type:'reasoning'},...state.blocks!.slice(1)]};
+  return chunks;
+ });
+ const {runtime,root}=await mount(adapter),agent=await runtime.start({id:'phased-reasoning',model,cwd:root,systemPrompt:'Worker'});
+ expect((await agent.send('Return the report.')).text).toBe('{"status":"ready"}');
+});
+it.each(['missing','malformed','unknown','wrong-provider','wrong-version','misaligned'])('preserves all text with %s phase metadata',async mode=>{
+ const adapter=new ScriptAdapter(()=>{
+  const chunks=phasedResponse(),finish=chunks.at(-1)!;
+  if(finish.type!=='finish')throw new Error('Missing finish');
+  const state=finish.replayState! as {response:Record<string,unknown>;blocks:Array<{type:string;textSignature:string}>};
+  if(mode==='missing')delete finish.replayState;
+  else if(mode==='misaligned')state.blocks.pop();
+  else if(mode==='wrong-provider'||mode==='wrong-version'){
+   const response=state.response;
+   if(mode==='wrong-provider')response.provider='other';else response.version=999;
+  }else state.blocks[0].textSignature=mode==='malformed'?'not-json':JSON.stringify({v:1,phase:'unknown'});
+  return chunks;
+ });
+ const {runtime,root}=await mount(adapter),agent=await runtime.start({id:'phase-fallback',model,cwd:root,systemPrompt:'Worker'});
+ expect((await agent.send('Return the report.')).text).toBe('Checking the requested result.\n{"status":"ready"}');
+});
+it('does not treat a commentary-only response as a final answer',async()=>{
+ const {runtime,root}=await mount(new ScriptAdapter(()=>phasedResponse(['commentary','commentary'])));
+ const agent=await runtime.start({id:'no-final',model,cwd:root,systemPrompt:'Worker'});
+ await expect(agent.send('Return the report.')).rejects.toMatchObject({code:'EMPTY_RESULT'});
+});
 it('cancels a run then resumes the same conversation with one fresh followup and no old inbox replay',async()=>{
  let entered!:()=>void;const entering=new Promise<void>(resolve=>entered=resolve);
  const adapter=new ScriptAdapter(async(request,index)=>{

@@ -2,7 +2,7 @@ import { mkdir, open } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve, join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
-import LlmRuntime, { BlockAssembler, createSystemMessage, createUserMessage, isAgentLoopRequest, markAgentLoopRequest, LlmError, ReasoningEffortId, type LlmAdapter, type ContentBlock, type StreamChunk } from '@deepseek-ai/dsh-llm';
+import LlmRuntime, { BlockAssembler, createSystemMessage, createUserMessage, isAgentLoopRequest, markAgentLoopRequest, LlmError, ReasoningEffortId, type AssistantMessage, type LlmAdapter, type ContentBlock, type StreamChunk } from '@deepseek-ai/dsh-llm';
 import SessionStore, { Session, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -510,6 +510,28 @@ async function auditNormalizedOutput(root:string,sessionId:string,number:number,
   finally{await file.close();}
 }
 
+/** Select final text without changing the durable message or its provider replay state. */
+function finalText(message:AssistantMessage):string {
+  const all=()=>message.content.filter(block=>block.type==='text').map(block=>block.text).join('\n');
+  const state=message.source.replayState as {response?:{kind?:string;version?:number;api?:string;provider?:string;model?:string};blocks?:Array<{type?:string;textSignature?:unknown}>}|undefined;
+  if(state?.response?.kind!=='pi-ai'||state.response.version!==2||state.response.api!=='openai-responses'
+    ||state.response.provider!==message.source.provider||state.response.model!==message.source.model
+    ||!Array.isArray(state.blocks)||state.blocks.length!==message.content.length
+    ||state.blocks.some((block,index)=>!block||block.type!==message.content[index].type))return all();
+  const selected:string[]=[];
+  for(const [index,block]of message.content.entries()){
+    if(block.type!=='text')continue;
+    const signature=state.blocks[index].textSignature;
+    if(typeof signature!=='string')return all();
+    let phase:unknown;
+    try{const parsed=JSON.parse(signature);if(parsed?.v!==1)return all();phase=parsed.phase;}catch{return all();}
+    // Unknown or absent phase metadata retains the provider-neutral behavior.
+    if(phase!=='commentary'&&phase!=='final_answer')return all();
+    if(phase==='final_answer')selected.push(block.text);
+  }
+  return selected.join('\n');
+}
+
 function resultOf(sessionId: string, events: readonly SessionEvent[]): NativeResult {
   const end = events.findLast(event => event.type === 'turn/end');
   if (!end || end.type !== 'turn/end') throw new NativeRuntimeError('NO_RESULT', 'Agent did not finish a turn');
@@ -521,7 +543,7 @@ function resultOf(sessionId: string, events: readonly SessionEvent[]): NativeRes
   const assistants = events.filter(event => event.type === 'assistant/message');
   const last = assistants.at(-1);
   const text = last?.type === 'assistant/message'
-    ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n') : '';
+    ? finalText(last.data.message) : '';
   const usage:NativeResult['usage'] = { inputTokens: 0, outputTokens: 0 };
   for (const event of assistants) {
     if (event.type !== 'assistant/message') continue;

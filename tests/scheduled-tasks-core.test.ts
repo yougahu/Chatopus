@@ -9,6 +9,46 @@ const initial=Date.UTC(2026,10,10,0);
 function fixture(file=':memory:') {let now=initial;const db=new DatabaseSync(file);const service=new ScheduledTaskService(db,{now:()=>now,allowedRoomIds:['room','other']});const user=(memberId='a',roleGroup:'member'|'group_admin'|'unknown'='member',roomId='room'):Extract<ScheduleActor,{kind:'user'}>=>({kind:'user',memberId,roomId,roleGroup,roleVerifiedAt:now,sourceMessageIds:['m1'],registeredBy:'router'});const input=(spec:ScheduleInput['scheduleSpec']={kind:'interval',intervalMs:HOUR_MS,anchorAt:now+60_000}):ScheduleInput=>({roomId:'room',title:'Daily report',content:'Summarize saved notes',executionKind:'worker',scheduleSpec:spec,timezone:'Asia/Shanghai'});return {db,service,user,input,now:()=>now,set:(value:number)=>{now=value;},admin:{kind:'admin'} as const};}
 const binding:ScheduleBinding={threadId:'t1',runId:'r1',revision:1,epoch:1};
 describe('scheduled task authorization and durable commands',()=>{
+  it('appends requirements exactly once, version-checks edits, and preserves plan identity and delivery settings',()=>{
+    const f=fixture();try{
+      const original=f.service.create(f.user(),{...f.input(),recipientIds:['a']},'create');
+      const patch={executionKind:'worker' as const,appendContent:'Include the date and a short conclusion.'};
+      const appended=f.service.update(f.user(),original.id,original.version,patch,'append');
+      expect(appended).toMatchObject({id:original.id,ownerId:original.ownerId,recipientIds:['a'],scheduleSpec:original.scheduleSpec,content:original.content+'\n\n'+patch.appendContent});
+      expect(appended).not.toHaveProperty('appendContent');
+      expect(f.service.update(f.user(),original.id,original.version,patch,'append')).toEqual(appended);
+      expect(()=>f.service.update(f.user(),original.id,original.version,patch,'stale')).toThrow('修改');
+      expect(()=>f.service.update(f.user('b'),original.id,appended.version,patch,'foreign')).toThrow();
+      const revised=f.service.update(f.user(),original.id,appended.version,{executionKind:'worker',content:'Summarize saved notes and include the date, without a conclusion.'},'replace');
+      expect(revised.content).toBe('Summarize saved notes and include the date, without a conclusion.');
+      expect(f.service.list(f.user()).total).toBe(1);
+    }finally{f.db.close();}
+  });
+  it('rejects conflicting, empty and oversized append patches without changing the task',()=>{
+    const f=fixture();try{
+      const original=f.service.create(f.user(),f.input(),'create');
+      for(const patch of [{content:'Replacement',appendContent:'Addition'},{appendContent:''},{appendContent:' '.repeat(3)},{appendContent:'x'.repeat(12000)}]){
+        expect(()=>f.service.update(f.user(),original.id,original.version,patch,'invalid')).toThrow();
+        expect(f.service.get(f.user(),original.id)).toEqual(original);
+      }
+      const system=f.service.create(f.admin,f.input(),'system');
+      expect(()=>f.service.update(f.user('a','group_admin'),system.id,system.version,{appendContent:'Addition'},'system-edit')).toThrow();
+    }finally{f.db.close();}
+  });
+  it('commits a Worker append only once and rejects a concurrent plan edit',()=>{
+    const f=fixture();try{
+      const original=f.service.create(f.user(),f.input(),'create'),actor={...f.user(),registeredBy:'worker' as const};
+      const mutation={op:'update' as const,id:original.id,expectedVersion:original.version,patch:{executionKind:'worker' as const,appendContent:'Include a conclusion.'}};
+      const proposed=f.service.propose(actor,mutation,binding,'append-proposal');
+      expect(f.service.get(f.user(),original.id).content).toBe(original.content);
+      f.service.commitProposals(actor,binding,[proposed.id]);f.service.commitProposals(actor,binding,[proposed.id]);
+      const current=f.service.get(f.user(),original.id);expect(current.content).toBe(original.content+'\n\nInclude a conclusion.');
+      const stale=f.service.propose(actor,{...mutation,expectedVersion:current.version},binding,'later-proposal');
+      f.service.update(f.user(),original.id,current.version,{title:'Revised title'},'concurrent');
+      expect(()=>f.service.commitProposals(actor,binding,[stale.id])).toThrow('修改');
+      expect(f.service.get(f.user(),original.id).content).toBe(current.content);
+    }finally{f.db.close();}
+  });
   it('persists optional recipient lists across restart, preserves omitted edits and supports clearing',()=>{
     const dir=mkdtempSync(join(tmpdir(),'schedule-recipients-')),file=join(dir,'state.sqlite'),f=fixture(file);
     try{

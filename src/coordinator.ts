@@ -444,7 +444,7 @@ export class Coordinator {
             try{
               if(preparationErrors.has(preparationKey(originalAction)))throw preparationErrors.get(preparationKey(originalAction));
               const receipt=this.scheduledTasks.applyRouter(message,action.operation);
-              this.store.enqueue({roomId,replyToMessageId:message.messageId||undefined,sourceInputId:message.id,text:this.scheduledTasks.receipt(receipt)},{id:'schedule-control:'+message.id});
+              this.store.enqueue({roomId,replyToMessageId:message.messageId||undefined,sourceInputId:message.id,text:this.scheduledTasks.receipt(receipt,action.operation.op)},{id:'schedule-control:'+message.id});
             }catch(error){this.store.enqueue({roomId,replyToMessageId:message.messageId||undefined,sourceInputId:message.id,text:this.taskError(error)},{id:'schedule-control:'+message.id});}
           }else if(action.action==='reply_direct'||action.action==='clarify'){
             if(emitted.has(action))continue;emitted.add(action);
@@ -460,7 +460,7 @@ export class Coordinator {
               try{
                 if(preparationErrors.has(preparationKey(originalAction)))throw preparationErrors.get(preparationKey(originalAction));
                 const receipts=this.scheduledTasks.service.transaction(()=>action.action==='open_thread'?action.scheduleOperations!.map((operation,index)=>this.scheduledTasks.applyRouter(message,operation,String(index))):[]);
-                this.store.enqueue({roomId,replyToMessageId:message.messageId||undefined,sourceInputId:message.id,text:receipts.map(receipt=>this.scheduledTasks.receipt(receipt)).join('\n')},{id:'schedule-control:'+message.id});
+                this.store.enqueue({roomId,replyToMessageId:message.messageId||undefined,sourceInputId:message.id,text:receipts.map((receipt,index)=>this.scheduledTasks.receipt(receipt,action.action==='open_thread'?action.scheduleOperations![index].op:undefined)).join('\n')},{id:'schedule-control:'+message.id});
               }catch(error){this.store.enqueue({roomId,replyToMessageId:message.messageId||undefined,sourceInputId:message.id,text:this.taskError(error)},{id:'schedule-control:'+message.id});}
             }
             const context=this.inputContext(message,action,request);
