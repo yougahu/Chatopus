@@ -92,7 +92,7 @@ describe('Router compaction',()=>{
       setup(ctx){ctx.on('session/event',(_session,event)=>{events.push(event);});}});
     await agent.send(oldHistory);
     await expect(agent.send('Only route this newest message.')).rejects.toThrow(/truncated|no text summary|Summary unavailable/);
-    expect(adapter.summaries).toHaveLength(failure==='max-tokens'?2:failure==='provider-error'?6:1);expect(adapter.main).toHaveLength(1);
+    expect(adapter.summaries).toHaveLength(failure==='max-tokens'?2:failure==='provider-error'?6:failure==='empty'?2:1);expect(adapter.main).toHaveLength(1);
     if(failure==='max-tokens')expect(adapter.summaries.map(request=>request.maxTokens)).toEqual([16384,16384]);
     expect(events.some(event=>event.type==='compaction/summary')).toBe(false);
     expect(events.some(event=>event.type==='compaction/end'&&event.data.error)).toBe(true);

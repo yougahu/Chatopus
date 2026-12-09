@@ -138,11 +138,12 @@ it('returns a stable model error after exactly six native adapter calls',async()
  await expect(agent.send('calculate')).rejects.toMatchObject({code:'MODEL_RETRIES_EXHAUSTED',message:expect.stringContaining('server overloaded')});
  expect(adapter.requests).toHaveLength(6);
 });
-it.each(['http-401','stream-error'] as const)('bounds actual pi-ai %s failures to six HTTP requests',async mode=>{
+it.each(['http-401','http-400','stream-error'] as const)('handles actual pi-ai %s failures with the appropriate retry policy',async mode=>{
  const {createServer}=await import('node:http');let calls=0;
  const server=createServer(async(req,res)=>{
   for await(const _chunk of req){}calls++;
   if(mode==='http-401'){res.writeHead(401,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{message:'invalid test credential',type:'invalid_request_error',code:'invalid_api_key'}}));}
+  else if(mode==='http-400'){res.writeHead(400,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{message:'This endpoint requires the Responses API protocol.',type:'invalid_request_error',code:'unsupported_parameter'}}));}
   else{
    res.writeHead(200,{'Content-Type':'text/event-stream'});
    res.end('event: response.failed\ndata: '+JSON.stringify({type:'response.failed',response:{id:'failed-test',status:'failed',error:{code:'server_error',message:'Our servers are currently overloaded.'}}})+'\n\n');
@@ -154,8 +155,11 @@ it.each(['http-401','stream-error'] as const)('bounds actual pi-ai %s failures t
  try{
   const runtime=await NativeAgentRuntime.create({root,compaction:false,providers:{wire:{api:'openai-responses',baseURL:`http://127.0.0.1:${address.port}/v1`,apiKeyEnv:'BOE2_RETRY_TEST_KEY',models:[{id:'test-model',input:['text']}],retryPolicy:{mode:'normal',maxRetries:0}}}});runtimes.push(runtime);
   const agent=await runtime.start({id:'wire-retry',model:{provider:'wire',model:'test-model'},cwd:root,systemPrompt:'Test',maxSteps:1});
-  await expect(agent.send('test')).rejects.toMatchObject({code:'MODEL_RETRIES_EXHAUSTED',message:expect.stringContaining(mode==='http-401'?'invalid test credential':'overloaded')});
-  expect(calls).toBe(6);
+  const failure=mode==='http-401'?{code:'AUTH',message:expect.stringContaining('401')}
+    :mode==='http-400'?{code:'INVALID_REQUEST',message:expect.stringContaining('400')}
+      :{code:'MODEL_RETRIES_EXHAUSTED',message:expect.stringContaining('overloaded')};
+  await expect(agent.send('test')).rejects.toMatchObject(failure);
+  expect(calls).toBe(mode==='stream-error'?6:1);
  }finally{delete process.env.BOE2_RETRY_TEST_KEY;await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));}
 });
 describe('native dsh runtime',()=>{

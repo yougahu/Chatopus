@@ -16,7 +16,7 @@ import { routeSchema, reportSchema, validateRouteActions, enforceReferenceThread
 import { describeAddressing, type AddressingBotReply } from './router-context.js';
 import { mergeRouterContext } from './runtime/router-recall.js';
 import { groupMessageSearch } from './runtime/group-message-search.js';
-import { modelRetriesExhausted, MODEL_ERROR_REPLY } from './runtime/model-retry.js';
+import { modelRetriesExhausted, nonRetryableModelError, MODEL_ERROR_REPLY } from './runtime/model-retry.js';
 import { enforceExplicitActivation, hasWakeCandidate, silentMessages } from './activation.js';
 import { withinRouterDeadline } from './runtime/router-budget.js';
 import { isSqliteBusy,retrySqliteBusy } from './runtime/sqlite-busy.js';
@@ -980,7 +980,7 @@ export class Coordinator {
       }
       const modelFailed=modelRetriesExhausted(e);
       const budget={...thread.workerBudget,remainingSteps:Math.max(0,thread.workerBudget.remainingSteps-steps)};
-      const terminal=modelFailed||['STEP_LIMIT','TIMEOUT','ABORTED','CANCELLED','CONTEXT_LIMIT','STRUCTURED_OUTPUT_INVALID','UNSUPPORTED','UNSUPPORTED_CAPABILITY','ROLE_NOT_ALLOWED','ROLE_UNVERIFIED','STALE_PROPOSAL','VERSION_CONFLICT','IDEMPOTENCY_CONFLICT','FORBIDDEN'].includes(code)
+      const terminal=modelFailed||nonRetryableModelError(e)||['STEP_LIMIT','TIMEOUT','ABORTED','CANCELLED','CONTEXT_LIMIT','COMPACTION_NO_TEXT_SUMMARY','STRUCTURED_OUTPUT_INVALID','UNSUPPORTED','UNSUPPORTED_CAPABILITY','ROLE_NOT_ALLOWED','ROLE_UNVERIFIED','STALE_PROPOSAL','VERSION_CONFLICT','IDEMPOTENCY_CONFLICT','FORBIDDEN'].includes(code)
         ||budget.remainingSteps<=0||budget.deadlineAt<=Date.now();
       const superseded=current.revision!==thread.revision;
       current.failures++;current.activeRunId=undefined;
@@ -988,7 +988,7 @@ export class Coordinator {
       if(!superseded)current.workerBudget=budget;
       current.status=superseded||!terminal&&current.failures<2?'queued':'failed';this.store.saveThread(current);
       this.recordTaskEvent(current.id);
-      const reason=code==='STEP_LIMIT'?'本轮已达到处理步数上限':code==='TIMEOUT'?'本轮已达到处理时间上限':code==='CONTEXT_LIMIT'?'本轮材料超过了处理容量':'本轮工具或模型处理未能完成';
+      const reason=code==='STEP_LIMIT'?'本轮已达到处理步数上限':code==='TIMEOUT'?'本轮已达到处理时间上限':code==='CONTEXT_LIMIT'?'本轮材料超过了处理容量':code==='COMPACTION_NO_TEXT_SUMMARY'?'上下文压缩未生成可用文本摘要':code==='INVALID_REQUEST'?'模型服务拒绝了请求，请检查 API 协议和请求参数':code==='AUTH'||code==='INVALID_CREDENTIAL'||code==='MISSING_CREDENTIAL'?'模型服务认证失败':code==='QUOTA'||code==='ACCOUNT_QUOTA'?'模型服务额度不足':'本轮工具或模型处理未能完成';
       if(current.status==='failed'){
         const outboxId=this.scheduledTasks.localResult(current)?undefined:this.store.enqueue({roomId:current.roomId,replyToMessageId:this.replyTarget(current),text:this.scheduledTasks.title(current,modelFailed?MODEL_ERROR_REPLY:reason+'，已停止自动重试。原问题和已有执行记录已保留。'),...this.scheduledTasks.recipients(current)},{id:'worker-failed:'+runId,threadId,revision:current.revision,epoch,scheduleRunId:current.scheduledTask?.scheduleRunId});
         this.scheduledTasks.finish(current,'failed',{outboxId,error:code});
