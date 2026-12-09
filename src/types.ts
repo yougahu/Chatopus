@@ -295,6 +295,7 @@ export interface WorkerRequest {
   scheduledInput?:ScheduledExecutionInput;
   /** Host-only tools, never serialized as part of the input snapshot. */
   taskTools?:ToolDefinition[];
+  groupMessageSearch?:ToolDefinition;
 }
 /** Host-only execution controls; never serialized into model context. */
 export interface RouterExecution {

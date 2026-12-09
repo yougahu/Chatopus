@@ -103,6 +103,19 @@ export class Store {
     const row=this.db.prepare('SELECT data FROM messages WHERE room=? AND id=? AND rowid < (SELECT rowid FROM messages WHERE room=? AND id=?)').get(room,id,room,beforeMessageId);
     return row?decode(row):undefined;
   }
+  /** A run-scoped, room-scoped reader over the locally received message prefix. */
+  groupMessageReader(room:string):RouterContextReader {
+    const lastMessage=Number((this.db.prepare('SELECT COALESCE(MAX(rowid),0) AS n FROM messages WHERE room=?').get(room) as {n:number}).n);
+    return async query=>{
+      if(query.kind!=='messages')throw new Error('Only messages are available');
+      const limit=Math.max(1,Math.min(4,query.limit??3)),offset=query.offset??0;
+      if(!Number.isInteger(offset)||offset<0||offset>100000)throw new Error('Invalid context page');
+      const term=(query.query??'').toLowerCase(),id=query.id??'',author=query.authorId??'';
+      const rows=this.db.prepare("SELECT data FROM messages WHERE room=? AND rowid<=? AND (?='' OR id=? OR json_extract(data,'$.messageId')=?) AND (?='' OR json_extract(data,'$.authorId')=?) AND (?='' OR instr(lower(json_extract(data,'$.text')),?)>0) ORDER BY rowid DESC LIMIT ? OFFSET ?")
+        .all(room,lastMessage,id,id,id,author,author,term,term,limit+1,offset);
+      return {messages:rows.slice(0,limit).map(row=>decode<GroupMessage>(row)),hasMore:rows.length>limit,...(rows.length>limit?{nextOffset:offset+limit}:{})};
+    };
+  }
   /** Recall is fixed to intake order, not untrusted platform timestamps. */
   routerContextReader(room:string,beforeMessageId?:string,now=Date.now()):RouterContextReader {
     const first=beforeMessageId?this.db.prepare('SELECT rowid FROM messages WHERE room=? AND id=?').get(room,beforeMessageId) as {rowid:number}|undefined:undefined;

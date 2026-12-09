@@ -79,6 +79,18 @@ function appendTo(threadId: string, request: RouterRequest): RouteAction[] {
 }
 
 function answers(publisher: MemoryPublisher) { return publisher.messages.filter(item => !item.dedupeKey.startsWith('ack:')); }
+it('gives a Worker a same-room message search frozen at run start',async()=>{
+ const {coordinator,runtime,store}=fixture();
+ const earlier=message('earlier','Historical source', {authorId:'B'});
+ store.ingest(earlier);
+ await coordinator.receive(message('current','请搜索群聊历史'));
+ const tool=runtime.workers[0].groupMessageSearch;
+ expect(tool?.name).toBe('group_message_search');
+ store.ingest(message('later','Historical later'));
+ store.ingest(message('foreign','Historical foreign',{roomId:'another-room'}));
+ const result=await tool!.execute({operation:'search',query:'Historical'}) as {messages:Array<{id:string}>};
+ expect(result.messages.map(item=>item.id)).toEqual([earlier.id]);
+});
 it('answers a quoted handoff query from stored text without changing a busy Worker',async()=>{
  const {coordinator,runtime,store,publisher}=fixture();const original='部署说明：'+ '完整条件。'.repeat(220);
  runtime.decide=request=>[{action:'open_thread',sourceMessageIds:request.messages.map(m=>m.id),subject:'部署说明',resolvedRequest:original}];
