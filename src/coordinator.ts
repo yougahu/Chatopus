@@ -15,6 +15,7 @@ import { renderToolTexts, assertToolTextReferencesUnchanged } from './tools/tool
 import { routeSchema, reportSchema, validateRouteActions, enforceReferenceThreads, ROUTER_REPLY_HISTORY_LIMIT } from './protocol.js';
 import { describeAddressing, type AddressingBotReply } from './router-context.js';
 import { mergeRouterContext } from './runtime/router-recall.js';
+import { groupMessageSearch } from './runtime/group-message-search.js';
 import { modelRetriesExhausted, MODEL_ERROR_REPLY } from './runtime/model-retry.js';
 import { enforceExplicitActivation, hasWakeCandidate, silentMessages } from './activation.js';
 import { withinRouterDeadline } from './runtime/router-budget.js';
@@ -929,6 +930,13 @@ export class Coordinator {
       const scheduledInput=this.scheduledTasks.input(thread);
       const workerRequest:WorkerRequest={thread,runId,inputs:this.workerInputs(threadId),workspace,signal:AbortSignal.any([abort.signal,AbortSignal.timeout(Math.max(1,thread.workerBudget.deadlineAt-Date.now()))]),
         budget:{remainingSteps:thread.workerBudget.remainingSteps,deadlineAt:thread.workerBudget.deadlineAt},previousRequirementSnapshot:this.store.requirementSnapshot(threadId),scheduledInput};
+      if(!isPrivateRoom(thread.roomId)){
+        const reader=this.store.groupMessageReader(thread.roomId);
+        workerRequest.groupMessageSearch=groupMessageSearch(reader,()=>{
+          workerRequest.signal?.throwIfAborted();
+          if(!this.roomAllowed(thread.roomId)||!this.accessCurrent(lease))throw new Error('Conversation access revoked');
+        });
+      }
       workerRequest.taskTools=this.scheduledTasks.workerTools(workerRequest);
       if(isPrivateRoom(thread.roomId)){workerRequest.taskTools.push(this.attachments.tool(workerRequest));workerRequest.attachmentWriter=this.attachments.writer(workerRequest);}
       const report=reportSchema.parse(await this.runtime.runWorker(workerRequest));

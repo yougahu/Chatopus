@@ -37,6 +37,28 @@ async function fixture(adapter:LlmAdapter,maxWorkerSteps=8,resolveImages?:(ids:s
 }
 function workerRequest(root:string):WorkerRequest{return {runId:'run1',workspace:join(root,'worker'),thread:{id:'t1',roomId:'room',subject:'配置项',ownerId:'a',sourceMessageId:'m1',explicit:true,participants:['a'],status:'running',revision:1,latestInputSeq:1,sessionId:'worker-t1',epoch:1,summary:''},inputs:[{seq:1,revision:1,message,kind:'question'}]};}
 const report={threadId:'t1',runId:'run1',coveredInputSeq:1,basedOnRevision:1,status:'ready',shortAnswer:'回答',assumptions:[],evidenceRefs:[],openQuestions:[]};
+it('mounts the host group search for Workers',async()=>{
+ let calls=0;
+ class SearchAdapter extends LlmAdapter{async *stream(request:GenerateOptions):AsyncIterable<StreamChunk>{
+  calls++;
+  expect(request.tools?.some(tool=>tool.name==='group_message_search')).toBe(true);
+  if(calls===1){
+   yield {type:'block-start',index:0,blockType:'tool-call'};
+   yield {type:'block-end',index:0,block:{type:'tool-call',id:ToolCallId('group-search'),name:'group_message_search',arguments:JSON.stringify({operation:'search',query:'historical'})}};
+   yield {type:'finish',reason:{kind:'tool-calls'}};return;
+  }
+  expect(JSON.stringify(request.messages)).toContain('historical source');
+  const text=JSON.stringify(report);
+  yield {type:'block-start',index:0,blockType:'text'};yield {type:'text-delta',index:0,text};
+  yield {type:'block-end',index:0,block:{type:'text',text}};yield {type:'finish',reason:{kind:'stop'}};
+ }}
+ const adapter=new SearchAdapter();
+ const {runtime,root}=await fixture(adapter);
+ const request=workerRequest(root);
+ request.groupMessageSearch={name:'group_message_search',description:'Search saved messages',inputSchema:{type:'object',properties:{operation:{type:'string'},query:{type:'string'}},required:['operation','query'],additionalProperties:false},execute:async()=>({messages:[{id:'older',text:'historical source'}]})};
+ expect(await runtime.runWorker(request)).toMatchObject({status:'ready'});
+ expect(calls).toBe(2);
+});
 it('uses a system schedule profile for tools, persona and instructions without inheriting conversation permissions',async()=>{
  const root=await mkdtemp(join(tmpdir(),'chat-scheduled-profile-'));disposers.push(()=>rm(root,{recursive:true,force:true}));
  const profile={name:'Chat',commonInstructions:'',routerInstructions:'',workerInstructions:'CHAT-ONLY-INSTRUCTION',skillIds:[],mcpIds:[],personaText:'CHAT-ONLY-PERSONA'};
