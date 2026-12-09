@@ -44,9 +44,10 @@ class CompactionAdapter extends LlmAdapter {
       { type: 'usage', usage: { inputTokens: 17, outputTokens: 3 } },
       { type: 'finish', reason: { kind: 'stop' } },
     ],
+    private readonly toolUpdate?: LlmResolvedModelInfo['toolUpdate'],
   ) { super(); }
   override async resolveModel(provider: string, name: string): Promise<LlmResolvedModelInfo> {
-    return { provider, id: name, name, context: { contextWindow: this.window } };
+    return { provider, id: name, name, context: { contextWindow: this.window }, ...(this.toolUpdate ? { toolUpdate: this.toolUpdate } : {}) };
   }
   async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
     this.requests.push(request);
@@ -148,6 +149,42 @@ describe('official dsh compaction in the real agent loop', () => {
     expect(resumedContext).toContain(summary);
     expect(resumedContext).toContain(correction);
     expect(resumedContext).not.toContain(oldHistory);
+  });
+
+  it('hides tools from compaction, retries one tool-only summary, and preserves history after repeated empty output', async () => {
+    const oldHistory = 'Original task facts. ' + 'Verified source details. '.repeat(1000);
+    const correction = 'Keep the original constraints and continue the comparison.';
+    const seed = new CompactionAdapter(8192, () => textResponse('saved original task'));
+    const { runtime: seedRuntime, root } = await mount(seed, { compaction: false });
+    const seeded = await seedRuntime.start({ id: 'empty-summary-retry', model, cwd: root, systemPrompt: 'Use verified technical sources.', resume: 'auto' });
+    await seeded.send(oldHistory);
+    await seedRuntime.close();
+
+    let summaryCalls = 0;
+    const adapter = new CompactionAdapter(8192, () => textResponse('continued'), () => {
+      summaryCalls++;
+      return summaryCalls <= 2 ? toolResponse() : textResponse(summary);
+    }, 'in-history');
+    const { runtime } = await mount(adapter, { root });
+    const agent = await runtime.start({
+      id: 'empty-summary-retry', model, cwd: root, systemPrompt: 'Use verified technical sources.', resume: 'auto',
+      tools: [{ name: 'resource_page', description: 'Read a source page', inputSchema: { type: 'object', properties: {} }, execute: async () => 'source' }],
+    });
+
+    expect((await agent.send(correction)).text).toBe('continued');
+    expect(adapter.summaries).toHaveLength(2);
+    expect(adapter.summaries.every(request => request.tools?.length === 0 && request.toolHistory === undefined)).toBe(true);
+    const preservedInput = textOf(adapter.mainRequests[0]);
+    expect(preservedInput).toContain(oldHistory);
+    expect(preservedInput).toContain(correction);
+    expect(preservedInput).not.toContain('<compacted-summary>');
+
+    expect((await agent.send('Continue from the preserved task history.')).text).toBe('continued');
+    expect(summaryCalls).toBe(3);
+    const recoveredInput = textOf(adapter.summaries[2]);
+    expect(recoveredInput).toContain(oldHistory);
+    expect(recoveredInput).toContain(correction);
+    expect(textOf(adapter.mainRequests.at(-1)!)).toContain('<compacted-summary>');
   });
 
   it('compacts old history before enforcing the host character ceiling even below model token pressure', async () => {

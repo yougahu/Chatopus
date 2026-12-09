@@ -113,3 +113,5 @@ npx tsx scripts/migrate-router-context.ts /absolute/state/directory
 3. 查看 `journalctl` 或进程标准错误，区分模型、工具、OneBot 连接和投递回执错误。
 4. 对异常任务先在后台查看原始输入、模型轨迹、工具结果和 Outbox 状态；`unknown` 投递不要盲目重发。
 5. 需要复现时使用临时状态目录运行 `chatopus ask`、`npm run replay` 或[验证方法](verification.md)中的离线检查，避免在生产状态上重复执行有副作用的任务。
+
+模型调用失败时，瞬时网络或服务端错误会按退避间隔重试；认证、额度、无效请求和不支持的选项会立即失败，重复发送同一请求无法修复这些错误。`COMPACTION_NO_TEXT_SUMMARY` 表示上下文压缩请求连续两次没有生成文本摘要。运行时会隐藏原请求的工具定义，并保留原会话历史；修复模型或端点配置后可以继续该会话。`INVALID_REQUEST` 通常需要核对模型服务要求的 API 协议、端点和请求参数。

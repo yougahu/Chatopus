@@ -20,7 +20,7 @@ import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner';
 import type { ImageMediaType, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import type { ModelSelection, ToolDefinition, RouterExecution } from '../types.js';
 import { RouterCompaction } from './router-compaction.js';
-import { retryModelStream } from './model-retry.js';
+import { COMPACTION_NO_TEXT_SUMMARY, retryModelStream } from './model-retry.js';
 import { resolveRouterCompactionSettings, type RouterCompactionSettings } from './router-compaction-policy.js';
 import { claimLogicalSession, DEFAULT_SESSION_MAX_BYTES, hasUnsettledWork, nextGeneration, readGeneration, surfaceSeed, writeGeneration, type SessionRotation, type SessionGeneration } from './session-generation.js';
 
@@ -141,15 +141,24 @@ export class NativeAgentRuntime {
     }
     ctx.on('llm/stream', (request, next) => {
       if (this.retryRequests.has(request)) return next();
+      // A compaction request summarizes the transcript; it must never execute
+      // tools merely because the transcript's original request had tools.
+      const effective=request.purpose==='compaction'?{...request,tools:[],toolHistory:undefined}:request;
       let first = true;
       return retryModelStream(() => {
-        if (first) { first = false; return next(); }
+        if (first) {
+          first = false;
+          if(effective===request)return next();
+          this.retryRequests.add(effective);
+          if(isAgentLoopRequest(request))markAgentLoopRequest(effective);
+          return ctx.llm.stream(effective);
+        }
         // Cordis continuations and prepared model calls are single-use. Each
         // retry dispatches a fresh call with the identical request snapshot.
-        const retry = {...request}; this.retryRequests.add(retry);
-        if (isAgentLoopRequest(request)) markAgentLoopRequest(retry);
+        const retry = {...effective}; this.retryRequests.add(retry);
+        if (isAgentLoopRequest(effective)) markAgentLoopRequest(retry);
         return ctx.llm.stream(retry);
-      }, request.signal);
+      }, request.signal, undefined, {retryEmptyTextSummary:request.purpose==='compaction'});
     });
     // This runs inside the retry middleware: each transport attempt, including an
     // unsuccessful summary, consumes the same durable business budget and reports usage.
@@ -160,6 +169,8 @@ export class NativeAgentRuntime {
       const started=Date.now(),assembler=new BlockAssembler();let code:string|undefined,finished=false;
       try{for await(const chunk of next()){assembler.push(chunk);if(chunk.type==='finish')finished=true;yield chunk;}
         const finish=assembler.finish;code=!finished?'INCOMPLETE_RESPONSE':finish.kind==='stop'||finish.kind==='tool-calls'?undefined:finish.kind==='error'||finish.kind==='aborted'?finish.failure.code:finish.kind;
+        if(!code&&request.purpose==='compaction'&&(finish.kind==='stop'||finish.kind==='tool-calls')
+          &&!assembler.blocks().some(block=>block.type==='text'&&block.text.trim().length>0))code='COMPACTION_NO_TEXT_ATTEMPT';
       }catch(error){code=String((error as {code?:unknown})?.code??'MODEL_CALL_FAILED');throw error;}
       finally{
         const elapsedMs=Date.now()-started;
