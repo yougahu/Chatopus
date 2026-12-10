@@ -943,12 +943,26 @@ export class Coordinator {
       if(this.stopped||!this.accessCurrent(lease))return;
       if(report.scheduleProposalIds?.length)await this.scheduledTasks.refreshWorkerActor(thread);
       if(!this.accessCurrent(lease))return;
-      const current=this.store.thread(threadId)!;
-      if(current.epoch!==epoch||current.activeRunId!==runId||current.status==='cancelled'||!this.scheduledTasks.valid(current)){this.scheduledTasks.rejectWorker(thread,runId,'stale_run');return;}
-      if(report.threadId!==threadId||report.runId!==runId||report.coveredInputSeq>current.latestInputSeq||report.basedOnRevision>current.revision)throw new Error('Worker report identity or version mismatch');
       this.store.transaction(()=>{
-        if(!this.scheduledTasks.valid(current))return;
-        if(current.revision!==thread.revision||current.latestInputSeq!==thread.latestInputSeq||this.active.get(threadId)?.supersededBy||report.coveredInputSeq<current.latestInputSeq||report.basedOnRevision<current.revision){this.store.saveRun(runId,threadId,'superseded',{...runData,endedAt:Date.now(),supersededByRevision:current.revision});this.store.telemetry('run_superseded',{threadId,runId,fromRevision:thread.revision,toRevision:current.revision});this.scheduledTasks.rejectWorker(thread,runId,'superseded');current.activeRunId=undefined;current.status='queued';this.store.saveThread(current);return;}
+        const current=this.store.thread(threadId);
+        if(!current||current.epoch!==epoch||current.activeRunId!==runId||current.status==='cancelled'||!this.scheduledTasks.valid(current)){
+          this.scheduledTasks.rejectWorker(thread,runId,'stale_run');
+          return;
+        }
+        if(current.revision!==runData.revision||current.latestInputSeq!==runData.throughInputSeq||this.active.get(threadId)?.supersededBy){
+          this.store.saveRun(runId,threadId,'superseded',{...runData,endedAt:Date.now(),supersededByRevision:current.revision});
+          this.store.telemetry('run_superseded',{threadId,runId,fromRevision:runData.revision,toRevision:current.revision});
+          this.scheduledTasks.rejectWorker(thread,runId,'superseded');
+          current.activeRunId=undefined;current.status='queued';this.store.saveThread(current);
+          return;
+        }
+        const partial=report.coveredInputSeq<runData.throughInputSeq;
+        const carriesDelivery=report.files?.length||report.fileAttachments?.length||report.images?.length||report.attachments?.length
+          ||report.hostLinks?.length||report.hostResultTexts?.length||report.scheduleProposalIds?.length||report.requirementSnapshot;
+        if(report.threadId!==threadId||report.runId!==runId||report.basedOnRevision!==runData.revision||report.coveredInputSeq>runData.throughInputSeq
+          ||partial&&(report.status!=='failed'||carriesDelivery)){
+          throw Object.assign(new Error('Worker report does not match its run binding'),{code:'WORKER_REPORT_BINDING_MISMATCH'});
+        }
         if(report.status==='ready')this.scheduledTasks.commitWorker(current,runId,report);
         else this.scheduledTasks.rejectWorker(thread,runId,report.status);
         this.store.saveRun(runId,threadId,'completed',{...runData,endedAt:Date.now(),report});current.activeRunId=undefined;
@@ -980,7 +994,7 @@ export class Coordinator {
       }
       const modelFailed=modelRetriesExhausted(e);
       const budget={...thread.workerBudget,remainingSteps:Math.max(0,thread.workerBudget.remainingSteps-steps)};
-      const terminal=modelFailed||nonRetryableModelError(e)||['STEP_LIMIT','TIMEOUT','ABORTED','CANCELLED','CONTEXT_LIMIT','COMPACTION_NO_TEXT_SUMMARY','STRUCTURED_OUTPUT_INVALID','UNSUPPORTED','UNSUPPORTED_CAPABILITY','ROLE_NOT_ALLOWED','ROLE_UNVERIFIED','STALE_PROPOSAL','VERSION_CONFLICT','IDEMPOTENCY_CONFLICT','FORBIDDEN'].includes(code)
+      const terminal=modelFailed||nonRetryableModelError(e)||['STEP_LIMIT','TIMEOUT','ABORTED','CANCELLED','CONTEXT_LIMIT','COMPACTION_NO_TEXT_SUMMARY','STRUCTURED_OUTPUT_INVALID','WORKER_REPORT_BINDING_MISMATCH','UNSUPPORTED','UNSUPPORTED_CAPABILITY','ROLE_NOT_ALLOWED','ROLE_UNVERIFIED','STALE_PROPOSAL','VERSION_CONFLICT','IDEMPOTENCY_CONFLICT','FORBIDDEN'].includes(code)
         ||budget.remainingSteps<=0||budget.deadlineAt<=Date.now();
       const superseded=current.revision!==thread.revision;
       current.failures++;current.activeRunId=undefined;

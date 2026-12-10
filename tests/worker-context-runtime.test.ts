@@ -76,7 +76,7 @@ describe('Worker context through real native tools and report validation',()=>{
     const {root,runtime}=await fixture(adapter),inputs=longInputs();
     expect(JSON.stringify(inputs).length).toBeGreaterThan(160_000);
     const first=await runtime.runWorker(request(root,inputs));
-    expect(first).toMatchObject({status:'ready',requirementSnapshot:{throughInputSeq:90,revision:90,inputDigest:expect.stringMatching(/^[a-f0-9]{64}$/)}});
+    expect(first).toMatchObject({status:'ready',coveredInputSeq:90,requirementSnapshot:{throughInputSeq:90,revision:90,inputDigest:expect.stringMatching(/^[a-f0-9]{64}$/)}});
     expect(scans).toBeGreaterThan(1);expect(scans).toBeLessThan(15);
     const next=request(root,[...inputs,input(91,'继续按该预算')],'r-next');next.previousRequirementSnapshot=first.requirementSnapshot;
     const second=await runtime.runWorker(next);expect(second).toMatchObject({status:'ready',requirementSnapshot:{throughInputSeq:91}});
@@ -84,7 +84,7 @@ describe('Worker context through real native tools and report validation',()=>{
   it('allows one coverage repair and then fails an unread ready report without asking for repeated user data',async()=>{
     const adapter=new Adapter(call=>text(report(userPayload(call),{shortAnswer:'错误预算10元',requirementState:{byAuthor:[{authorId:'owner',text:'预算10元',sourceSeqs:[1,90]}]}})));
     const {root,runtime}=await fixture(adapter),result=await runtime.runWorker(request(root,longInputs()));
-    expect(adapter.requests).toHaveLength(2);expect(result.status).toBe('failed');expect(result.requirementSnapshot).toBeUndefined();
+    expect(adapter.requests).toHaveLength(2);expect(result).toMatchObject({status:'failed',coveredInputSeq:1,basedOnRevision:90});expect(result.requirementSnapshot).toBeUndefined();
     expect(result.shortAnswer).not.toContain('10元');expect(result.shortAnswer).toContain('已保存的条件和原文仍保留');expect(result.openQuestions).toEqual([]);
     const corrective=adapter.requests[1].messages.filter(message=>message.role==='user').at(-1)!;
     expect(JSON.stringify(corrective)).toContain('input_coverage_required');

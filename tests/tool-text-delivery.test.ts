@@ -66,7 +66,7 @@ it('retains the original template across deferred send retries',async()=>{
 });
 it('strips model-supplied receipts but retains host receipts for persisted reports',()=>{
  const f=fixture(),report={threadId:f.receipt.threadId,runId:'run',coveredInputSeq:1,basedOnRevision:1,status:'ready',shortAnswer:f.reference,hostResultTexts:[f.receipt]};
- expect(parseReport(JSON.stringify(report)).hostResultTexts).toBeUndefined();
+ expect(parseReport(JSON.stringify(report))).not.toHaveProperty('hostResultTexts');
  expect(reportSchema.parse(report).hostResultTexts).toEqual([f.receipt]);
 });
 it('keeps captured text reproducible when an explicitly requested resend follows an uncertain send',async()=>{

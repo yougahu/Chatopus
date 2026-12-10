@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { RouteAction, RouterRequest, WorkerReport } from './types.js';
+import type { RouteAction, RouterRequest } from './types.js';
 import { memberMemoryUpdateSchema,memberMemoryKeySchema,memberMemoryScopeSchema } from './memory/types.js';
 import { scheduleModelMutationSchema } from './scheduled-tasks/tools.js';
 
@@ -35,7 +35,6 @@ export const routeSchema = z.array(z.discriminatedUnion('action', [
   z.object({ action: z.literal('defer_result'), resultId: z.string(), delayMs: z.number().int().min(100).max(30_000), memoryUpdates:z.never().optional() }),
 ])).min(1).max(20);
 const modelReportSchema = z.object({
-  threadId: z.string(), runId: z.string(), coveredInputSeq: z.number().int().positive(), basedOnRevision: z.number().int().positive(),
   status: z.enum(['ready','needs_input','failed']), shortAnswer: z.string().min(1).max(12_000),
   details: z.string().optional(), assumptions: z.array(z.string()).default([]),
   evidenceRefs: z.array(z.string()).default([]), openQuestions: z.array(z.string()).default([]),
@@ -44,8 +43,9 @@ const modelReportSchema = z.object({
   scheduleProposalIds:z.array(z.string().min(1).max(200)).max(5).optional(),
   requirementState:z.object({byAuthor:z.array(z.object({authorId:z.string().min(1).max(120),text:z.string().min(1).max(8000),sourceSeqs:z.array(z.number().int().positive()).min(1).max(128)})).min(1).max(32)}).optional(),
 });
-/** Internal reports retain host-resolved files; model JSON never supplies them. */
+/** Internal reports include the host's run binding and resolved tool receipts. */
 export const reportSchema = modelReportSchema.extend({
+  threadId: z.string(), runId: z.string(), coveredInputSeq: z.number().int().nonnegative(), basedOnRevision: z.number().int().positive(),
   hostResultTexts:z.array(z.object({reference:z.string(),text:z.string().max(12000),sha256:z.string().regex(/^[a-f0-9]{64}$/),resultId:z.string(),pointer:z.string(),threadId:z.string(),runId:z.string(),revision:z.number().int().positive()})).max(20).optional(),
   hostLinks:z.array(z.object({reference:z.string(),url:z.string(),sha256:z.string(),threadId:z.string(),runId:z.string(),revision:z.number().int().positive()})).max(20).optional(),
   hostMemberMemory:z.array(z.object({memberId:z.string().min(1),revision:z.number().int().nonnegative(),
@@ -154,7 +154,7 @@ export function parseRoutesForRequest(text:string,request:RouterRequest):RouteAc
   validateRouteActions(enforceReferenceThreads(actions,request),request);
   return actions;
 }
-export function parseReport(text:string,options:{scheduled?:boolean}={}):WorkerReport {
+export function parseReport(text:string,options:{scheduled?:boolean}={}) {
   const value=parseJson(text);
   if(options.scheduled&&value&&typeof value==='object'&&!Array.isArray(value)){
     // Scheduled instructions have no chat-author checkpoint or recursive proposal.
@@ -232,8 +232,8 @@ inputs中的contextMessages是宿主补入的历史图或直接引用，保留�
 用户条件与资料按作者区分。Thread对象和工具工作空间限定本任务。不要修改共享知识，不发送群消息，不访问其他用户本地文件。
 若缺失的用户信息确实阻止有效回答，status=needs_input，shortAnswer只提出必要问题。查询或工具失败时，依照已启用工具或适用skill的指引检查可恢复原因并继续完成任务；确认仍受阻时说明具体缺失交付与实际限制，不能编造成功。
 ready表示本轮关键交付已完成。用户要求的文件、链接或其他产物因工具故障未生成或验证时，用status=failed，并在shortAnswer中说明已完成部分与缺失交付；不能用文字介绍代替明确要求的产物后标ready，也不能把工具故障转成向用户索要额外条件。
-最终只输出JSON：{threadId,runId,coveredInputSeq,basedOnRevision,status:"ready"|"needs_input"|"failed",shortAnswer,details?,assumptions:[],evidenceRefs:[],openQuestions:[],images?:["工具返回的artifactId"],files?:["artifact_publish返回的artifactId"]}。
-coveredInputSeq是已处理的最大输入序号（一个正整数，不是数组）；basedOnRevision也是一个正整数。assumptions、evidenceRefs、openQuestions均为字符串数组，evidenceRefs中直接填公开来源URL或证据描述，不填对象。
+最终只输出JSON：{status:"ready"|"needs_input"|"failed",shortAnswer,details?,assumptions:[],evidenceRefs:[],openQuestions:[],images?:["工具返回的artifactId"],files?:["artifact_publish返回的artifactId"]}。任务标识、版本和输入覆盖范围由宿主填写。
+assumptions、evidenceRefs、openQuestions均为字符串数组，evidenceRefs中直接填公开来源URL或证据描述，不填对象。
 inputSnapshot 是宿主提供的有界输入视图。previousSnapshot 按作者保存上次已核对的有效需求；新输入只替换明确纠正或撤销的部分，其余目标、约束和交付要求继续有效。原始输入优先于这些解释。inputSnapshot.requiredReads 表示尚未完整读取的新增原文，先用worker_input_history按页read或scan读完；省略的旧输入并非已撤销，可按sourceSeqs回查，不能让用户重复提供。
 普通聊天任务的最终报告同时给出requirementState:{byAuthor:[{authorId,text,sourceSeqs:[正整数]}]}，逐作者保存本轮后仍有效的目标、约束、交付要求、撤销/更正和待补信息；保留上次未被新输入更改的条件，不把工具事实或群友条件记成用户要求。sourceSeqs引用支持该作者要求的原始输入序号，总体控制在16000字符内。宿主核对归属和已读范围后保存供下一轮使用；不编造覆盖范围。inputSnapshot.mode=scheduled时是宿主登记的定时执行，省略requirementState和scheduleProposalIds，不输出空作者数组或伪造作者。
 最终正文保留用户需要的结果和依据，不展示内部路径或原始工具日志。`;

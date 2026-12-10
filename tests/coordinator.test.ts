@@ -1423,6 +1423,27 @@ it.each(['STEP_LIMIT','TIMEOUT','CONTEXT_LIMIT','STRUCTURED_OUTPUT_INVALID'])('d
  const rows=store.db.prepare("SELECT data FROM telemetry WHERE kind='run_failed'").all();expect(rows).toHaveLength(1);
  expect(JSON.parse(String(rows[0].data))).toMatchObject({threadId:store.threads()[0].id,runId:runtime.workers[0].runId,code});
 });
+it('rejects a report from a different run with a Worker error and saves no result',async()=>{
+ const {coordinator,runtime,store}=fixture();
+ await coordinator.receive(message('wrong-run'));
+ runtime.complete(0,{runId:'other-run'});
+ await coordinator.drain(1000);
+ const [thread]=store.threads();
+ expect(thread).toMatchObject({status:'failed',lastFailure:{code:'WORKER_REPORT_BINDING_MISMATCH',retryable:false}});
+ expect(runtime.workers).toHaveLength(1);
+ expect(store.result('result-'+runtime.workers[0].runId)).toBeUndefined();
+});
+it('delivers an unread-input failure without rerunning the same revision',async()=>{
+ const {coordinator,runtime,store,publisher}=fixture();
+ await coordinator.receive(message('unread-input'));
+ const shortAnswer='本轮材料未核对完整。';
+ runtime.complete(0,{status:'failed',coveredInputSeq:0,shortAnswer});
+ await coordinator.drain(1000);
+ expect(runtime.workers).toHaveLength(1);
+ expect(store.threads()[0].status).toBe('failed');
+ expect(answers(publisher).map(({message})=>message.text)).toEqual([shortAnswer]);
+ expect(store.result('result-'+runtime.workers[0].runId)?.report.coveredInputSeq).toBe(0);
+});
 it('shares time and remaining steps across an infrastructure retry',async()=>{
  const {coordinator,runtime}=fixture();await coordinator.receive(message('retry-budget'));
  const budget=runtime.workers[0].budget!;

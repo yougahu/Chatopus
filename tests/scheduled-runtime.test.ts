@@ -176,10 +176,10 @@ describe('native scheduled task runtime tools',()=>{
     expect(adapter.requests).toHaveLength(1);
   });
   it('uses the scheduled report contract on the formatting repair too',async()=>{
-    const adapter=new Adapter((_call,index)=>index===0?[{type:'text-delta',index:0,text:'The report follows: not JSON'},{type:'finish',reason:{kind:'stop'}}]:text(report({requirementState:{byAuthor:[]}})));
+    const adapter=new Adapter((_call,index)=>index===0?[{type:'text-delta',index:0,text:'The report follows: not JSON'},{type:'finish',reason:{kind:'stop'}}]:text({status:'ready',shortAnswer:'整理完成，新增3条。',requirementState:{byAuthor:[]}}));
     const {root,runtime,config}=await fixture(adapter),req=request(root,true);
     req.thread.scheduledTask!.executionConfigRevision=scheduledExecutionConfigRevision(config,req.thread.roomId);
-    expect(await runtime.runWorker(req)).toMatchObject({status:'ready',shortAnswer:'整理完成，新增3条。'});
+    expect(await runtime.runWorker(req)).toMatchObject({status:'ready',shortAnswer:'整理完成，新增3条。',threadId:req.thread.id,runId:req.runId,coveredInputSeq:1,basedOnRevision:1});
     expect(adapter.requests).toHaveLength(2);
   });
   it('keeps ordinary chat author validation and scheduled deliverable validation strict',async()=>{
