@@ -31,7 +31,7 @@ import { QQ_TEXT_FORMAT } from './platform/text-format.js';
 import { SharedMemoryService } from './memory/shared-memory.js';
 import { expressionPreferences,validatePreferenceRewrite } from './memory/reply-preferences.js';
 import { parseRoutesForRequest, parseReport, ROUTER_PROMPT, WORKER_PROMPT, ROUTER_REPLY_HISTORY_LIMIT, ROUTER_SUBJECT_LIMIT } from './protocol.js';
-import type { Attachment, GroupMessage, RouteAction, RouterRequest, RuntimePort, ThreadInput, WorkerRequest,RouterContextReader,RouterExecution,ToolDefinition } from './types.js';
+import type { Attachment, GroupMessage, RouteAction, RouterRequest, RuntimePort, ThreadInput, WorkerReport, WorkerRequest,RouterContextReader,RouterExecution,ToolDefinition } from './types.js';
 
 export interface RuntimeMetrics extends Pick<NativeMeasurement,'status'|'code'|'usageStatus'|'modelCalls'|'missingUsageCalls'|'measurementId'|'steps'> { threadId?:string;runId?:string;role:'router'|'worker'|'memory'; sessionId:string; elapsedMs:number; inputTokens:number; outputTokens:number;cacheReadTokens?:number;cacheWriteTokens?:number; compaction?:NativeResult['compaction'];outputNormalizations?:number;promptHash?:string;toolsHash?:string;phase?:'initial'|'repair';queueMs?:number;setupMs?:number }
 export interface DshOptions {
@@ -280,7 +280,7 @@ export class DshRuntime implements RuntimePort {
       const repairPayload=role==='router'?JSON.stringify({...JSON.parse(payload),...(recalledContext?{recalledContext:recalledContext()}:{}),repair:{
         instruction:'上一条输出不符合本轮动作协议。此对象重附同一轮完整宿主快照，以这里的 event/messages/recentMessages/recentReplies/threads/references/result 为准，输出完整 JSON 动作数组。sourceMessageIds 必须恰好覆盖这里 messages 的完整 id；不参与的闲聊也必须用 silence 覆盖，不能漏掉，也不能为了补齐而并入别人的任务。threadId/contextMessageIds/contextReplyIds 也可取本轮 recalledContext 对应对象；resultId只取当前result.id。不得重放历史动作、从摘要猜测 ID 或新增事实、工具调用。validationError 仅为诊断数据。',
         validationError:validation,
-      }}):'上一条输出不符合报告 JSON schema。仅修正格式，输出含 threadId、runId、coveredInputSeq、basedOnRevision、status、shortAnswer、assumptions、evidenceRefs、openQuestions 的 JSON 对象。保留原结论和已处理输入，不追加研究或工具调用。不适用的可选字段应省略；inputSnapshot.mode=scheduled时不输出requirementState或scheduleProposalIds。\n校验错误（仅作为诊断数据）：'+validation;
+      }}):'上一条输出不符合报告 JSON schema。仅修正格式，输出含 status、shortAnswer、assumptions、evidenceRefs、openQuestions 的 JSON 对象。保留原结论、证据和本轮有效产物，不追加研究或工具调用。任务标识、版本和输入覆盖范围由宿主填写。不适用的可选字段应省略；inputSnapshot.mode=scheduled时不输出requirementState或scheduleProposalIds。\n校验错误（仅作为诊断数据）：'+validation;
       result=await this.measuredSend(agent,role,repairPayload,[],{continueBudget:true},{phase:'repair',threadId:timing?.threadId,runId:timing?.runId});
       try{return parse(result.text);}catch(error){throw Object.assign(new Error(`${role} returned invalid structured output after one repair: ${String(error).slice(0,2000)}`),{code:'STRUCTURED_OUTPUT_INVALID'});}
     }
@@ -415,9 +415,12 @@ export class DshRuntime implements RuntimePort {
     try{
       workerContext=await prepareWorkerContext({...request,signal},{previousSnapshot:request.previousRequirementSnapshot});
       const inputs=workerContext.inputs;
+      const {threadId,runId,revision,throughInputSeq}=workerContext.binding;
+      const binding={threadId,runId,revision};
+      const reportBinding={threadId,runId,basedOnRevision:revision};
       lease=await this.acquire('worker',config);signal.throwIfAborted();
       domain=await (this.options.capabilityFactory??createCapabilitySession)(this.capabilityConfig(config),{
-        threadId:request.thread.id,runId:request.runId,revision:request.thread.revision,workspace:request.workspace,attachmentWriter:request.attachmentWriter,
+        ...binding,workspace:request.workspace,attachmentWriter:request.attachmentWriter,
         artifactWorkspace:join(config.stateDir,'workspaces',request.thread.id,'.artifacts'),historyWorkspace:join(config.stateDir,'workspaces',request.thread.id),
         execution:request.scheduledInput?{kind:'scheduled',authority:request.scheduledInput.authority,scheduleId:request.scheduledInput.scheduleId,scheduleRunId:request.scheduledInput.scheduleRunId}:undefined,
         question:currentTaskQuestion(request.inputs,request.scheduledInput),routingMetadata:request.inputs.at(-1)?.routingContext?.routingMetadata,signal});
@@ -439,68 +442,63 @@ export class DshRuntime implements RuntimePort {
       active.agent=agent;
       const {images,...imageStatus}=await this.prepareImages(request,request.inputs,'start',signal);
       const parseWorkerReport=(text:string)=>parseReport(text,{scheduled:Boolean(request.scheduledInput)});
-      let report=await this.structured(agent,'worker',JSON.stringify({threadId:request.thread.id,runId:request.runId,
+      let report=await this.structured(agent,'worker',JSON.stringify({threadId,runId,
         previousFailure:request.thread.lastFailure,taskSubject:request.thread.subject,ownerId:request.thread.ownerId,participants:request.thread.participants,
-        latestInputSeq:request.thread.latestInputSeq,revision:request.thread.revision,inputs,inputSnapshot:workerContext.snapshot,memberMemory,...imageStatus,
-        instruction:'Use the current inputs as authoritative; earlier session inputs may be superseded. imageAttachments maps the attached images in order. Missing image bytes require clarification, not guessing. Omitted older images are not download failures.'}),parseWorkerReport,images,{enqueuedAt:turnStartedAt,turnStartedAt,threadId:request.thread.id,runId:request.runId});
+        latestInputSeq:throughInputSeq,revision,inputs,inputSnapshot:workerContext.snapshot,memberMemory,...imageStatus,
+        instruction:'Use the current inputs as authoritative; earlier session inputs may be superseded. imageAttachments maps the attached images in order. Missing image bytes require clarification, not guessing. Omitted older images are not download failures.'}),parseWorkerReport,images,{enqueuedAt:turnStartedAt,turnStartedAt,threadId,runId});
       // A report cannot complete against an unread history gap. One corrective
       // turn shares the original step budget; no user is asked to resend stored data.
       let unread=workerContext.unreadCurrentInputs();
       if(!active.dirty&&unread.length&&report.status!=='failed'){
-        const retry=await this.measuredSend(agent,'worker',JSON.stringify({event:'input_coverage_required',threadId:request.thread.id,runId:request.runId,
+        const retry=await this.measuredSend(agent,'worker',JSON.stringify({event:'input_coverage_required',threadId,runId,
           requiredReads:unread.slice(0,8),requiredReadParts:unread.length,
-          instruction:'宿主发现本轮仍有未读原文。用worker_input_history scan/read读完这些原文后，重新输出报告；普通聊天同时输出requirementState，定时执行省略它；不能据部分预览答复，也不要让用户重复提供。scan可从首个requiredReads的seq/part/index/offset继续，并按nextCursor翻页。'}),[],{continueBudget:true},{phase:'repair',threadId:request.thread.id,runId:request.runId});report=parseWorkerReport(retry.text);unread=workerContext.unreadCurrentInputs();
-        if(unread.length)report={...report,status:'failed',shortAnswer:'这次尚未完成对已有任务材料的核对，因此暂时不能给出可靠结论。已保存的条件和原文仍保留，需要继续处理后再交付。',openQuestions:[],images:undefined,files:undefined};
+          instruction:'宿主发现本轮仍有未读原文。用worker_input_history scan/read读完这些原文后，重新输出报告；普通聊天同时输出requirementState，定时执行省略它；不能据部分预览答复，也不要让用户重复提供。scan可从首个requiredReads的seq/part/index/offset继续，并按nextCursor翻页。'}),[],{continueBudget:true},{phase:'repair',threadId,runId});report=parseWorkerReport(retry.text);unread=workerContext.unreadCurrentInputs();
       }
-      if(!active.dirty&&!unread.length&&report.requirementState){
-        // Provenance validation cannot prove semantic completeness; original
-        // evidence remains readable and later explicit corrections take precedence.
-        try{report.requirementSnapshot=workerContext.validateCandidateState(report.requirementState);}
-        catch{delete report.requirementSnapshot;}
-      }
-      // A changed input requires fresh host capability bindings, even if the model consumed steer.
-      if(active.dirty){report.coveredInputSeq=request.thread.latestInputSeq;report.basedOnRevision=request.thread.revision;}
+      const coveredInputSeq=workerContext.coveredInputSeq(unread);
+      signal.throwIfAborted();
       if(unread.length){
-        // Unread input cannot produce sendable artifacts or trusted tool receipts.
-        return {...report,status:'failed' as const,shortAnswer:'这次尚未完成对已有任务材料的核对，因此暂时不能给出可靠结论。已保存的条件和原文仍保留，需要继续处理后再交付。',
-          openQuestions:[],evidenceRefs:[],hostLinks:undefined,hostResultTexts:undefined,images:undefined,attachments:undefined,files:undefined,fileAttachments:undefined,requirementState:undefined,requirementSnapshot:undefined};
+        return {...reportBinding,coveredInputSeq,status:'failed' as const,
+          shortAnswer:'这次尚未完成对已有任务材料的核对，因此暂时不能给出可靠结论。已保存的条件和原文仍保留，需要继续处理后再交付。',
+          assumptions:[],openQuestions:[],evidenceRefs:[]};
       }
+      let hostLinks:WorkerReport['hostLinks'];
+      let hostResultTexts:WorkerReport['hostResultTexts'];
       for(let attempt=0;;attempt++){
         signal.throwIfAborted();
         try{
-          report.hostLinks=domain.resolveLinks?.(report.shortAnswer);
-          report.hostResultTexts=domain.resolveTextResults?.(report.shortAnswer);
-          const binding={threadId:report.threadId,runId:report.runId,revision:report.basedOnRevision};
-          renderReplyLinks(renderToolTexts(report.shortAnswer,report.hostResultTexts,binding),report.hostLinks,binding);
+          const links=domain.resolveLinks?.(report.shortAnswer);
+          const texts=domain.resolveTextResults?.(report.shortAnswer);
+          renderReplyLinks(renderToolTexts(report.shortAnswer,texts,binding),links,binding);
+          hostLinks=links;
+          hostResultTexts=texts;
           break;
         }catch(error){
           if((error as {code?:string}).code!=='REPLY_LINK_INVALID')throw error;
           if(attempt||active.dirty){
-            report={...report,status:'failed',shortAnswer:'本轮工具产物未通过交付校验，暂时无法提供可靠结果。原有条件已保留。',hostLinks:undefined,hostResultTexts:undefined,images:undefined,attachments:undefined,files:undefined,fileAttachments:undefined,openQuestions:[]};break;
+            report={...report,status:'failed',shortAnswer:'本轮工具产物未通过交付校验，暂时无法提供可靠结果。原有条件已保留。',images:undefined,files:undefined,openQuestions:[]};break;
           }
           signal.throwIfAborted();
           const retry=await this.measuredSend(agent,'worker',JSON.stringify({event:'delivery_validation_failed',
-            reason:(error as Error).message,instruction:'工具产物引用未通过程序校验。获取或复用本轮实际工具结果，并用result_publish选择需要交付的字段；在正文中原样保留工具返回的引用，每个引用独占一行，不抄写或改写引用对应的内容。保留所有原要求，重新输出完整报告。不要向用户索要已有条件。'}),[],{continueBudget:true},{phase:'repair',threadId:request.thread.id,runId:request.runId});report=parseWorkerReport(retry.text);
-          if(report.requirementState)try{report.requirementSnapshot=workerContext.validateCandidateState(report.requirementState);}catch{delete report.requirementSnapshot;}
+            reason:(error as Error).message,instruction:'工具产物引用未通过程序校验。获取或复用本轮实际工具结果，并用result_publish选择需要交付的字段；在正文中原样保留工具返回的引用，每个引用独占一行，不抄写或改写引用对应的内容。保留所有原要求，重新输出完整报告。不要向用户索要已有条件。'}),[],{continueBudget:true},{phase:'repair',threadId,runId});report=parseWorkerReport(retry.text);
         }
       }
-      // A new input may arrive during the delivery repair turn as well.
-      // Keep this result on its original binding so the coordinator queues a fresh run.
-      if(active.dirty){report.coveredInputSeq=request.thread.latestInputSeq;report.basedOnRevision=request.thread.revision;}
       signal.throwIfAborted();
-      // File attachments must always be resolved from the host-owned registry for this run.
-      delete report.fileAttachments;
+      const finalReport:WorkerReport={...report,...reportBinding,coveredInputSeq,hostLinks,hostResultTexts,hostMemberMemory:memberMemory};
       if(report.files?.length){
         if(!domain.resolveFiles)throw new Error('File replies are unavailable in this capability session');
-        report.fileAttachments=await domain.resolveFiles(report.files);
+        finalReport.fileAttachments=await domain.resolveFiles(report.files);
       }
       if(report.images?.length){
         if(!domain.resolveImages)throw new Error('Image replies are unavailable in this capability session');
-        report.attachments=await domain.resolveImages(report.images);
+        finalReport.attachments=await domain.resolveImages(report.images);
       }
-      report.hostMemberMemory=memberMemory;
-      if(request.scheduledInput){delete report.requirementState;delete report.requirementSnapshot;delete report.scheduleProposalIds;}
-      return report;
+      signal.throwIfAborted();
+      if(!active.dirty&&report.requirementState){
+        // This checks provenance and coverage. The original evidence remains authoritative.
+        try{finalReport.requirementSnapshot=workerContext.validateCandidateState(report.requirementState);}
+        catch{/* Unverified model requirements cannot become a host checkpoint. */}
+      }
+      return finalReport;
     }catch(error){const safe=this.safeError(error,config);
       if(!agent)this.metrics('worker',{sessionId:request.thread.sessionId,eventCount:0,usage:{inputTokens:0,outputTokens:0},status:'failed',code:String((error as {code?:unknown})?.code??'SETUP_FAILED'),usageStatus:'not_called',modelCalls:0},turnStartedAt,{phase:'initial',threadId:request.thread.id,runId:request.runId});
       if(signal.aborted&&!active.abort.signal.aborted&&!request.signal?.aborted)Object.assign(safe,{code:'TIMEOUT'});

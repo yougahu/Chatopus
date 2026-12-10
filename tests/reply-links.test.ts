@@ -19,6 +19,6 @@ it('only accepts tool receipts bound to the current task and preserves URLs byte
 it('strips forged model link receipts but retains trusted receipts in internal reports',()=>{
  const registry=new ReplyLinks(binding),ref=registry.register('https://example.test/result');
  const report={...binding,basedOnRevision:1,coveredInputSeq:1,status:'ready',shortAnswer:ref,hostLinks:registry.resolve(ref)};
- expect(parseReport(JSON.stringify(report)).hostLinks).toBeUndefined();
+ expect(parseReport(JSON.stringify(report))).not.toHaveProperty('hostLinks');
  expect(reportSchema.parse(report).hostLinks).toHaveLength(1);
 });

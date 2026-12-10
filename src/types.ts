@@ -152,6 +152,7 @@ export interface WorkerReport {
   hostMemberMemory?:import('./memory/member-updates.js').MemberMemoryProjection[];
   threadId: string;
   runId: string;
+  /** Highest fully supplied input in order. Zero means none were supplied in full. */
   coveredInputSeq: number;
   basedOnRevision: number;
   status: 'ready' | 'needs_input' | 'failed';

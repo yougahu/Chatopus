@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -6,6 +6,9 @@ import { LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '
 import { DshRuntime, roleProviderProfile, routerPayload, type DshOptions } from '../src/dsh-runtime.js';
 import { NativeAgentRuntime } from '../src/runtime/native.js';
 import { loadConfig } from '../src/config.js';
+import { Coordinator } from '../src/coordinator.js';
+import { Store } from '../src/store.js';
+import { MemoryPublisher } from '../src/platform/memory.js';
 import type { GroupMessage, OutgoingImage, OutgoingFile, RouterRequest, WorkerRequest } from '../src/types.js';
 import { createCapabilitySession, type CapabilitySession as DomainSession } from '../src/capabilities.js';
 import { ReplyLinks, linkError } from '../src/tools/reply-links.js';
@@ -37,27 +40,45 @@ async function fixture(adapter:LlmAdapter,maxWorkerSteps=8,resolveImages?:(ids:s
 }
 function workerRequest(root:string):WorkerRequest{return {runId:'run1',workspace:join(root,'worker'),thread:{id:'t1',roomId:'room',subject:'配置项',ownerId:'a',sourceMessageId:'m1',explicit:true,participants:['a'],status:'running',revision:1,latestInputSeq:1,sessionId:'worker-t1',epoch:1,summary:''},inputs:[{seq:1,revision:1,message,kind:'question'}]};}
 const report={threadId:'t1',runId:'run1',coveredInputSeq:1,basedOnRevision:1,status:'ready',shortAnswer:'回答',assumptions:[],evidenceRefs:[],openQuestions:[]};
-it('mounts the host group search for Workers',async()=>{
- let calls=0;
+it('publishes a Worker report with placeholder IDs after executing the group search once',async()=>{
+ let workerCalls=0;
  class SearchAdapter extends LlmAdapter{async *stream(request:GenerateOptions):AsyncIterable<StreamChunk>{
-  calls++;
-  expect(request.tools?.some(tool=>tool.name==='group_message_search')).toBe(true);
-  if(calls===1){
-   yield {type:'block-start',index:0,blockType:'tool-call'};
-   yield {type:'block-end',index:0,block:{type:'tool-call',id:ToolCallId('group-search'),name:'group_message_search',arguments:JSON.stringify({operation:'search',query:'historical'})}};
-   yield {type:'finish',reason:{kind:'tool-calls'}};return;
+  let output:unknown;
+  if(request.model==='router'){
+   const input=currentInput(request).payload as RouterRequest;
+   output=input.result?[{action:'publish_result',resultId:input.result.id}]
+    :[{action:'open_thread',sourceMessageIds:[message.id],subject:'Find the configuration source'}];
+  }else{
+   expect(request.tools?.some(tool=>tool.name==='group_message_search')).toBe(true);
+   if(++workerCalls===1){
+    yield {type:'block-start',index:0,blockType:'tool-call'};
+    yield {type:'block-end',index:0,block:{type:'tool-call',id:ToolCallId('group-search'),name:'group_message_search',arguments:JSON.stringify({operation:'search',query:'historical'})}};
+    yield {type:'finish',reason:{kind:'tool-calls'}};return;
+   }
+   expect(JSON.stringify(request.messages)).toContain('historical source');
+   output={...report,threadId:'t-00000000-0000-0000-0000-000000000000',runId:'r-00000000-0000-0000-0000-000000000000',coveredInputSeq:999,basedOnRevision:999};
   }
-  expect(JSON.stringify(request.messages)).toContain('historical source');
-  const text=JSON.stringify(report);
+  const text=JSON.stringify(output);
   yield {type:'block-start',index:0,blockType:'text'};yield {type:'text-delta',index:0,text};
   yield {type:'block-end',index:0,block:{type:'text',text}};yield {type:'finish',reason:{kind:'stop'}};
  }}
- const adapter=new SearchAdapter();
- const {runtime,root}=await fixture(adapter);
- const request=workerRequest(root);
- request.groupMessageSearch={name:'group_message_search',description:'Search saved messages',inputSchema:{type:'object',properties:{operation:{type:'string'},query:{type:'string'}},required:['operation','query'],additionalProperties:false},execute:async()=>({messages:[{id:'older',text:'historical source'}]})};
- expect(await runtime.runWorker(request)).toMatchObject({status:'ready'});
- expect(calls).toBe(2);
+ const {runtime,root,config}=await fixture(new SearchAdapter());
+ config.routerBatchWindowMs=0;
+ const store=new Store(join(root,'state.sqlite')),publisher=new MemoryPublisher();
+ const coordinator=new Coordinator(config,store,runtime,publisher);
+ disposers.push(async()=>{try{await coordinator.close();}finally{store.close();}});
+ const groupMessageReader=store.groupMessageReader.bind(store);
+ const search=vi.fn((...args:Parameters<ReturnType<Store['groupMessageReader']>>)=>groupMessageReader(message.roomId)(...args));
+ vi.spyOn(store,'groupMessageReader').mockReturnValue(search);
+ store.ingest({...message,id:'old-input',messageId:'old',text:'historical source'});
+ await coordinator.receive(message);
+ await coordinator.drain(1000);
+ const [thread]=store.threads();
+ const runs=store.db.prepare('SELECT id,status FROM runs WHERE thread_id=?').all(thread.id);
+ expect(runs).toEqual([{id:expect.any(String),status:'completed'}]);
+ expect(store.result('result-'+runs[0].id)?.report).toMatchObject({...report,threadId:thread.id,runId:runs[0].id});
+ expect(publisher.messages.filter(item=>!item.dedupeKey.startsWith('ack:')).map(item=>item.message.text)).toEqual([report.shortAnswer]);
+ expect(workerCalls).toBe(2);expect(search).toHaveBeenCalledTimes(1);
 });
 it('uses a system schedule profile for tools, persona and instructions without inheriting conversation permissions',async()=>{
  const root=await mkdtemp(join(tmpdir(),'chat-scheduled-profile-'));disposers.push(()=>rm(root,{recursive:true,force:true}));
@@ -78,12 +99,12 @@ it('uses a system schedule profile for tools, persona and instructions without i
 });
 it('repairs a link once and attaches only tool-owned receipts before completion',async()=>{
  const registry=new ReplyLinks({threadId:'t1',runId:'run1',revision:1}),reference=registry.register('https://example.test/original');
- const adapter=new Adapter((_request,index)=>JSON.stringify({...report,shortAnswer:index===0?'bad copied URL':reference}));
+ const adapter=new Adapter((_request,index)=>JSON.stringify({status:'ready',shortAnswer:index===0?'bad copied URL':reference}));
  const {runtime,root}=await fixture(adapter,8,undefined,{capabilityFactory:async()=>({tools:[],systemContext:'test',close:async()=>{},resolveLinks:answer=>{
    if(answer!==reference)throw linkError('Use the returned reference');
    return registry.resolve(answer);
  }})});
- const result=await runtime.runWorker(workerRequest(root));expect(result).toMatchObject({status:'ready',shortAnswer:reference,hostLinks:[{url:'https://example.test/original'}]});expect(adapter.requests).toHaveLength(2);
+ const result=await runtime.runWorker(workerRequest(root));expect(result).toMatchObject({...report,shortAnswer:reference,hostLinks:[{url:'https://example.test/original'}]});expect(adapter.requests).toHaveLength(2);
 });
 it('fails delivery after one unsuccessful repair instead of repeating a bad link',async()=>{
  const adapter=new Adapter(()=>JSON.stringify(report));
@@ -190,7 +211,7 @@ it('drops injected or stale file metadata when the report selects no registered 
 });
 it('fails a report with an unresolved file instead of claiming delivery',async()=>{
  let closed=false;
- const {runtime,root}=await fixture(new Adapter(()=>JSON.stringify({...report,files:['file-from-old-run']})),8,undefined,{capabilityFactory:async()=>({tools:[],systemContext:'test',close:async()=>{closed=true;},resolveFiles:async()=>{throw new Error('Reply file unavailable in this run');}})});
+ const {runtime,root}=await fixture(new Adapter(()=>JSON.stringify({...report,runId:'old-run',files:['file-from-old-run']})),8,undefined,{capabilityFactory:async()=>({tools:[],systemContext:'test',close:async()=>{closed=true;},resolveFiles:async()=>{throw new Error('Reply file unavailable in this run');}})});
  await expect(runtime.runWorker(workerRequest(root))).rejects.toThrow('unavailable in this run');expect(closed).toBe(true);
 });
 it('removes file selections when link validation repair fails',async()=>{

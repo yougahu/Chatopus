@@ -105,7 +105,7 @@ it('scheduled Worker file delivery retains one parent delivery status',async()=>
 });
 it('never accepts file paths from model output',()=>{
   const report={threadId:'task',runId:'run',coveredInputSeq:1,basedOnRevision:1,status:'ready',shortAnswer:'ready',files:['file-current'],fileAttachments:[{file:'/private/secret'}]};
-  expect(parseReport(JSON.stringify(report)).fileAttachments).toBeUndefined();
+  expect(parseReport(JSON.stringify(report))).not.toHaveProperty('fileAttachments');
   expect(()=>parseReport(JSON.stringify({...report,files:['duplicate','duplicate']}))).toThrow();
 });
 it('blocks a scheduled plan on unknown upload and keeps its failure notice separate',async()=>{

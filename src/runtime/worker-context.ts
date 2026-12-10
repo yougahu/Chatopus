@@ -16,12 +16,15 @@ interface TextPart { seq:number; part:Part; index?:number; text:string; sourceRo
 export interface WorkerInputReadRange { seq:number; part:Part; index?:number; offset:number; totalCharacters:number }
 export interface WorkerContextOptions { maxChars?:number; recentInputs?:number; persist?:boolean; previousSnapshot?:WorkerRequirementSnapshot }
 export interface WorkerContext {
+  binding: Readonly<{threadId:string;runId:string;revision:number;throughInputSeq:number}>;
   inputs: unknown[];
   snapshot: Record<string, unknown>;
   /** Originals selected for image attachment and extension input preparation. */
   selectedInputs: ThreadInput[];
   tools: ToolDefinition[];
   unreadCurrentInputs(): WorkerInputReadRange[];
+  /** Last fully supplied input before the first unread part. */
+  coveredInputSeq(unread: readonly WorkerInputReadRange[]): number;
   /** Validate provenance/coverage and stamp model-authored requirements with host identity. */
   validateCandidateState(value:unknown): WorkerRequirementSnapshot;
   /** All original evidence newer than the validated requirement checkpoint must be consumed. */
@@ -124,7 +127,8 @@ async function prepareScheduledWorkerContext(request:WorkerRequest,options:Worke
       if(await readFile(file,'utf8')!==contents)throw new Error('Run already has a different scheduled input snapshot');
     }
   }
-  return {inputs,snapshot,selectedInputs:[],tools:[tool],unreadCurrentInputs,
+  return {binding,inputs,snapshot,selectedInputs:[],tools:[tool],unreadCurrentInputs,
+    coveredInputSeq:unread=>unread.length?0:binding.throughInputSeq,
     assertReady(report){if(report.status==='ready'&&unreadCurrentInputs().length)throw Object.assign(new Error('Scheduled instructions remain unread'),{code:'WORKER_CONTEXT_UNREAD'});},
     validateCandidateState(){throw new Error('Scheduled inputs do not create user-author requirement checkpoints');},close(){closed=true;}};
 }
@@ -306,7 +310,11 @@ export async function prepareWorkerContext(request:WorkerRequest,options:WorkerC
         return end<part.totalCharacters?[{...part,offset:end}]:[];
       });
   }
-  return {inputs,snapshot,selectedInputs,tools:[tool],unreadCurrentInputs,
+  return {binding,inputs,snapshot,selectedInputs,tools:[tool],unreadCurrentInputs,
+    coveredInputSeq(unread){
+      const firstUnread=unread[0];
+      return firstUnread?originals.findLast(input=>input.seq<firstUnread.seq)?.seq??0:binding.throughInputSeq;
+    },
     assertReady(report){
       if(report.status!=='ready')return;
       const unread=unreadCurrentInputs();
