@@ -138,7 +138,7 @@ it('returns a stable model error after exactly six native adapter calls',async()
  await expect(agent.send('calculate')).rejects.toMatchObject({code:'MODEL_RETRIES_EXHAUSTED',message:expect.stringContaining('server overloaded')});
  expect(adapter.requests).toHaveLength(6);
 });
-it.each(['http-401','http-400','stream-error'] as const)('handles actual pi-ai %s failures with the appropriate retry policy',async mode=>{
+it.each(['http-401','http-400','stream-error','truncated','invalid-json'] as const)('handles actual pi-ai %s failures with the appropriate retry policy',async mode=>{
  const {createServer}=await import('node:http');let calls=0;
  const server=createServer(async(req,res)=>{
   for await(const _chunk of req){}calls++;
@@ -146,6 +146,12 @@ it.each(['http-401','http-400','stream-error'] as const)('handles actual pi-ai %
   else if(mode==='http-400'){res.writeHead(400,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{message:'This endpoint requires the Responses API protocol.',type:'invalid_request_error',code:'unsupported_parameter'}}));}
   else{
    res.writeHead(200,{'Content-Type':'text/event-stream'});
+   if (mode === 'truncated' || mode === 'invalid-json') {
+     res.write('event: response.output_text.delta\n\n');
+     if (mode === 'invalid-json') res.write('event: response.output_text.delta\ndata: {broken\n\n');
+     res.end('data: [DONE]\n\n');
+     return;
+   }
    res.end('event: response.failed\ndata: '+JSON.stringify({type:'response.failed',response:{id:'failed-test',status:'failed',error:{code:'server_error',message:'Our servers are currently overloaded.'}}})+'\n\n');
   }
  });
@@ -157,9 +163,11 @@ it.each(['http-401','http-400','stream-error'] as const)('handles actual pi-ai %
   const agent=await runtime.start({id:'wire-retry',model:{provider:'wire',model:'test-model'},cwd:root,systemPrompt:'Test',maxSteps:1});
   const failure=mode==='http-401'?{code:'AUTH',message:expect.stringContaining('401')}
     :mode==='http-400'?{code:'INVALID_REQUEST',message:expect.stringContaining('400')}
-      :{code:'MODEL_RETRIES_EXHAUSTED',message:expect.stringContaining('overloaded')};
+      :{code:'MODEL_RETRIES_EXHAUSTED',message:expect.stringContaining({
+        'stream-error': 'overloaded', truncated: 'before a terminal response event', 'invalid-json': 'malformed server-sent event JSON',
+      }[mode])};
   await expect(agent.send('test')).rejects.toMatchObject(failure);
-  expect(calls).toBe(mode==='stream-error'?6:1);
+  expect(calls).toBe(mode.startsWith('http-') ? 1 : 6);
  }finally{delete process.env.BOE2_RETRY_TEST_KEY;await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));}
 });
 describe('native dsh runtime',()=>{
@@ -225,6 +233,68 @@ describe('native dsh runtime',()=>{
    const a=await runtime.start({id:'limited',model,cwd:root,systemPrompt:'worker',maxSteps:2,tools:[{name:'resource_loop',description:'loop',inputSchema:{type:'object',properties:{}},execute:async()=>1}]});
    await expect(a.send('work')).rejects.toThrow('step limit');
  });
+});
+
+it('finishes a Responses tool round trip with empty delta events and no duplicate calls', async () => {
+  const { createServer } = await import('node:http');
+  const requests: unknown[] = [];
+  const executed: unknown[] = [];
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    requests.push(JSON.parse(Buffer.concat(chunks).toString()));
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+    const send = (type: string, fields: object) => {
+      res.write('event: ' + type + '\r\ndata: ' + JSON.stringify({ type, ...fields }) + '\r\n\r\n');
+    };
+    const first = requests.length === 1;
+    const response = { id: 'resp_' + requests.length, object: 'response', status: 'in_progress', output: [] };
+    const item = first
+      ? { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{"value":"青"}' }
+      : { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: '完整结果' }] };
+    send('response.created', { response });
+    send('response.output_item.added', { output_index: 0, item: { ...item, arguments: '', content: [] } });
+    if (first) {
+      send('response.function_call_arguments.delta', { output_index: 0, delta: '{"value":' });
+      res.write('event: response.function_call_arguments.delta\r\n\r\n'.repeat(10));
+      send('response.function_call_arguments.done', { output_index: 0, arguments: item.arguments });
+    } else {
+      send('response.output_text.delta', { output_index: 0, content_index: 0, delta: '完整' });
+      res.write('event: response.output_text.delta\n\n'.repeat(7));
+    }
+    send('response.output_item.done', { output_index: 0, item });
+    send('response.completed', { response: { ...response, status: 'completed', output: [item],
+      usage: { input_tokens: 12, output_tokens: 4, total_tokens: 16 } } });
+    res.end();
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Missing listener');
+  const root = await mkdtemp(join(tmpdir(), 'responses-tool-'));
+  roots.push(root);
+  process.env.CHATOPUS_WIRE_TEST_KEY = 'test-key';
+  try {
+    const runtime = await NativeAgentRuntime.create({ root, compaction: false, providers: {
+      wire: { api: 'openai-responses', baseURL: 'http://127.0.0.1:' + address.port + '/v1',
+        apiKeyEnv: 'CHATOPUS_WIRE_TEST_KEY', models: [{ id: 'test-model' }] },
+    } });
+    runtimes.push(runtime);
+    const agent = await runtime.start({
+      id: 'wire-tool', model: { provider: 'wire', model: 'test-model' }, cwd: root, systemPrompt: 'Test',
+      tools: [{ name: 'lookup', description: 'Look up a value',
+        inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
+        execute: async args => { executed.push(args); return 'verified'; } }],
+    });
+    const result = await agent.send('Look up the value.');
+    expect(executed).toEqual([{ value: '青' }]);
+    expect(requests).toHaveLength(2);
+    expect(JSON.stringify(requests[1])).toContain('verified');
+    expect(result.text).toBe('完整结果');
+    expect(result.usage).toEqual({ inputTokens: 24, outputTokens: 8 });
+  } finally {
+    delete process.env.CHATOPUS_WIRE_TEST_KEY;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 it('sends model, reasoning, vision and auth through the official dsh pi-ai Responses adapter',async()=>{
