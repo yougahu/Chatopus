@@ -21,6 +21,7 @@ import type { ImageMediaType, ImageAttachmentRef } from '@deepseek-ai/dsh-attach
 import type { ModelSelection, ToolDefinition, RouterExecution } from '../types.js';
 import { RouterCompaction } from './router-compaction.js';
 import { COMPACTION_NO_TEXT_SUMMARY, retryModelStream } from './model-retry.js';
+import { mountResponsesStream } from './responses-stream.js';
 import { resolveRouterCompactionSettings, type RouterCompactionSettings } from './router-compaction-policy.js';
 import { claimLogicalSession, DEFAULT_SESSION_MAX_BYTES, hasUnsettledWork, nextGeneration, readGeneration, surfaceSeed, writeGeneration, type SessionRotation, type SessionGeneration } from './session-generation.js';
 
@@ -135,6 +136,7 @@ export class NativeAgentRuntime {
     await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 1 });
     if (this.options.providers && Object.keys(this.options.providers).length) {
       await ctx.plugin(PiAi, { providers: this.options.providers });
+      mountResponsesStream(ctx, this.options.providers);
     }
     for (const [provider, adapter] of Object.entries(this.options.adapters ?? {})) {
       ctx.llm.registerAdapter([provider], adapter);
